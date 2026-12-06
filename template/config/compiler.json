@@ -1,0 +1,9 @@
+{
+  "compiler_id": "agbcc",
+  "compiler": "toolchain/agbcc/bin/agbcc",
+  "as": "toolchain/binutils/usr/bin/arm-none-eabi-as",
+  "ld": "toolchain/binutils/usr/bin/arm-none-eabi-ld",
+  "objcopy": "toolchain/binutils/usr/bin/arm-none-eabi-objcopy",
+  "rom": "baserom.gba",
+  "base": "0x08000000"
+}

@@ -1,0 +1,132 @@
+---
+name: gba-decomp-kickoff
+description: "Kick off and run a Game Boy Advance matching decompilation from a .gba ROM. Use when someone has a GBA ROM and wants a decomp project: identify the original compiler (agbcc / gcc2.96 / agbccpp / agbcc-fe8j), split the cartridge into a byte-identical build, decompile functions to C, and prove each function by recompiling it to the original bytes."
+---
+
+# Kicking off a GBA decompilation
+
+The goal is a matching decomp: the cartridge rebuilds **byte for byte**, and a
+function is done only when its C compiles with the game's original compiler to
+exactly the original bytes. This works for the common case (the game is one flat
+ROM at `0x08000000`). It does not apply to a ROM whose code is loaded and
+relocated at runtime from compressed/overlay files; detect that early.
+
+## Step 1 — Setup and identification
+
+1. Ask the user for the `.gba` ROM. Never download one.
+2. Install the toolchain (network, ~10 MB):
+   ```sh
+   scripts/setup_toolchain.sh ./toolchain
+   ```
+   It fetches `pret/agbcc` (native Linux x86-64) and the Arch
+   `arm-none-eabi-binutils` package (modern GNU `as`/`ld`/`objcopy`/`nm`), with no
+   root required. A `venv` and `capstone` are optional, only for the survey.
+3. Read the header (title, game code, maker, version) with
+   `scripts/identify_compiler.py`.
+4. Identify the compiler. The script extracts each compiler's `libc.a`/`libgcc.a`
+   members, finds long exact byte runs of them inside the ROM, and scores the
+   compilers. `memcpy`/`memset` (C, compiler-specific) plus `__udivdi3`
+   (assembly) are strong signals. **Do not guess from the publisher.**
+   * If the winner is `gcc2.96` and the only available build is a Windows PE
+     binary, run it through **wibo** (`scripts/with_wibo.sh`). The decomp.me
+     artifact is a 32-bit Linux build, so wibo is not needed for that one; the
+     original Camelot release is Windows.
+   * Record the result in `config/compiler.json`.
+
+## Step 2 — Byte-identical baseline
+
+```sh
+make setup      # survey, match libraries, build config/units.json
+make rom        # assembles asm/rom.s and compares to baserom.gba
+make rom-units  # links the complete split and compares to baserom.gba
+```
+
+`asm/rom.s` is a single `.incbin` of the ROM. It is the safety net: it always
+rebuilds exactly, and it is what un-decompiled bytes come from. `make setup`
+also surveys candidates, matches library members, and writes a complete unit map
+(`config/units.json`) that covers every byte; `make rom-units` proves the split
+by linking its `.incbin` slices.
+
+## Step 3 — Function survey
+
+`make setup` runs `scripts/split_rom.py`, which:
+
+* collects ARM/Thumb branch targets and prologue candidates,
+* merges them into a sorted list with sizes,
+* writes `build/functions.tsv` (`addr size source name`).
+
+Then `scripts/map_libraries.py TOOLCHAIN ROM` matches `libc.a`/`libgcc.a`
+members relocation-aware (ignoring linked `BL`/absolute words) and writes
+`config/library.json`. `scripts/split_units.py` merges verified C units, library
+matches and heuristic starts into `config/units.json`: every byte is a `func`,
+`lib`, `blob` or `data` unit, and `sum(size) == len(ROM)`.
+
+Use the survey to choose the next function; do not trust it as ground truth.
+Only `verified: true` units (C or library) have proven boundaries. Short,
+low-score library matches are plausible but should be confirmed.
+
+## Step 4 — Matching C
+
+For each function:
+
+1. Put the C in `src/` with a header-prototyped name (`func_0801F008` until a
+   better name is known).
+2. Add an entry to `config/functions.json`:
+   ```json
+   {
+     "name": "func_0801F008",
+     "addr": "0x0801F008",
+     "size": 48,
+     "source": "src/game/queue.c",
+     "flags": ["-mthumb-interwork", "-O2"],
+     "symbols": {
+       "count": {"addr": "0x02000130"},
+       "table": {"addr": "0x020056F0"}
+     },
+     "callees": {
+       "func_08024CEC": "0x08024CEC"
+     }
+   }
+   ```
+3. `make check` compiles the source at the original address with the identified
+   compiler, links it with the globals and callees pinned to their real
+   addresses, and compares the bytes. Iterate until it says `MATCH`.
+
+Rules that make matches real:
+
+* **Flags matter.** Library code in this ROM is compiled without
+  `-mthumb-interwork`; game code uses `-mthumb-interwork`. Which one applies is
+  part of the function's entry.
+* **`-O2` is the default**, but verify per function.
+* **Addresses matter.** Globals must be pinned; a literal-pool word carrying a
+  wrong address fails the byte comparison.
+* **Don't fake it.** No `.incbin` or inline assembly inside a decompiled C
+  function unless the original really is hand-written assembly; if it is,
+  matching assembly is the correct deliverable, not C.
+
+## Step 5 — Build from C
+
+Replace the function's bytes in the ROM build with the compiled C. Because each
+unit is placed at its original address and only replaces the same number of
+bytes, `make rom-c` keeps matching: it links the split, compiles every `func`
+unit, checks each against the ROM, overlays it, and requires the final image to
+be byte-identical. A decompiled function whose compiled size differs cannot be
+dropped in; shrink it (step 7 of dc-decomp-kickoff) or leave it as bytes.
+
+## Step 6 — Progress
+
+`make progress` prints:
+
+* verified functions / total functions in `config/functions.json`,
+* verified code bytes,
+* split coverage (`config/units.json`) and library members,
+* the compiler and its evidence line.
+
+## Hard rules
+
+* Never commit the ROM or anything carrying its bytes (`baserom.gba`,
+  `build/`, extracted assets) — the generated `.gitignore` excludes them.
+* A function is "done" only on a byte match, never on "looks equivalent".
+* Prefer the smallest correct C; recompile after every change.
+* When the compiler is a Windows-only binary, wrap *every* invocation in wibo;
+  never mix wibo and native runs for the same unit.
