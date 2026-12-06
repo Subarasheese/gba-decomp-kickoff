@@ -1,5 +1,9 @@
 # <GAME> decompilation
 
+![C-Equivalent](https://img.shields.io/badge/C--equivalent-0%25-lightgrey?style=flat-square)
+![Byte-Matched](https://img.shields.io/badge/byte--matched-0%25-blue?style=flat-square)
+![ROM Rebuild](https://img.shields.io/badge/ROM%20rebuild-byte--identical-brightgreen?style=flat-square)
+
 Matching decompilation of `<GAME>` (`<ROM>`). Built with the original compiler;
 `make rom-c` reproduces the cartridge byte for byte, using C wherever a unit is
 proven and original bytes for the rest.
