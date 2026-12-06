@@ -122,6 +122,19 @@ dropped in; shrink it (step 7 of dc-decomp-kickoff) or leave it as bytes.
 * split coverage (`config/units.json`) and library members,
 * the compiler and its evidence line.
 
+## Step 7 — Optional Native PC Port & Verification
+
+Once lifted/decompiled C covers the executable ROM, `template/port/` + `scripts/gen_port.py` can compile the game natively for the host CPU (SDL3 + OpenGL, zero CPU emulation):
+
+1. Configure `"port"` in `config/compiler.json` (`entry`, `irq_table`, `crt0_copies`, `title`).
+2. Run `python3 port/tools/gen_port.py` — it generates `port/gen/` and automatically runs `scripts/check_signatures.py` to catch cross-TU ABI mismatches.
+3. Build with `cmake -S port -B build/native -G Ninja && ninja -C build/native`.
+
+### Common GBA pitfalls to watch for
+* **Stack-argument veneers**: If an ARM function in `relocated_arm_entries` / `rom_arm_entries` takes `stack_args > 0`, its Thumb veneer *must* also be listed in `thumb_stack_args` and `thumb_stack_call_widths` (verified automatically by `check_signatures.py`).
+* **Indirect IRQ / VBlank callbacks**: Handlers stored only in RAM function-pointer tables (never called via direct `BL`) won't be discovered by static call-graph crawling — add them to `thumb_extra_entries`.
+* **Self-modifying IWRAM ARM code**: Engines like Shin'en GAX copy ARM mixer templates to IWRAM and patch instructions (volume immediates, `add`/`sub` opcodes) at runtime. Static C lifted from ROM bytes cannot reflect runtime instruction patching; intercept those relocated calls in `gba_call()` with a native C implementation that reads the patched immediates/opcodes.
+
 ## Hard rules
 
 * Never commit the ROM or anything carrying its bytes (`baserom.gba`,

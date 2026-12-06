@@ -35,8 +35,9 @@ The list of GBA compilers and their build recipes is taken from
 | 3 | **Survey and split** | Find candidate functions (BL/BX targets, ARM/Thumb prologues), write `build/functions.tsv`, match `libc.a`/`libgcc.a` members relocation-aware, and merge everything into a complete byte-covering unit map (`config/units.json`). |
 | 4 | **Matching C, one function at a time** | Write C, compile it with the identified compiler at the original address, and compare the bytes. A function is done only when the bytes match. |
 | 5 | **Build from C** | `make rom-c` links the complete split, replaces every proven C unit with its compiled bytes, and still produces a byte-identical cartridge; `make rom` is the plain baseline. |
-| 6 | **Lift & equivalence verification** | `make lift` runs `batch_equiv.py` (`lift_cfg.py` + `lift_arm.py` + Unicorn `verify_lift.py`) to lift Thumb, ARM, startup-relocated ARM, and inline-ARM Thumb functions to C and differentially verify behavior (returns, RAM/MMIO/BIOS/call traces). `make lift-match` runs straight-line byte-matching lifting. |
-| 7 | **Progress** | `make progress` reports verified functions and bytes. |
+| 6 | **Lift & equivalence verification** | `make lift` runs `batch_equiv.py` (`lift_cfg.py` + `lift_arm.py` + Unicorn `verify_lift.py`) to lift Thumb, ARM, startup-relocated ARM, and inline-ARM Thumb functions to C and differentially verify behavior (returns, RAM/MMIO/BIOS/call traces). `scripts/check_signatures.py` verifies cross-TU C parameter arity across lifted files. |
+| 7 | **Native PC port (optional)** | `template/port/` + `scripts/gen_port.py` compiles the decompiled/lifted C natively with SDL3 + OpenGL (no CPU emulation), including GBA PPU, DirectSound DMA1/DMA2 audio, 6/14-bit EEPROM saves, XInput/gamepad support, and headless verification. |
+| 8 | **Progress** | `make progress` reports verified functions and bytes. |
 
 ## Quick start
 
