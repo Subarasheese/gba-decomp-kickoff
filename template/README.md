@@ -34,7 +34,8 @@ make rom        # plain baseline (whole ROM as one incbin)
 make check      # recompile every unit in config/functions.json and compare bytes
 make progress   # verified C / census total, library units and split coverage
 make census     # count validated Thumb/ARM starts (needs capstone)
-make lift       # auto-lift straight-line Thumb, keep only byte matches
+make lift       # lift every function to C, verify behavior in Unicorn (parallel)
+make lift-match # auto-lift straight-line Thumb, keep only byte matches
 make clean
 ```
 
@@ -44,9 +45,12 @@ make clean
 2. Add a unit to `config/functions.json`.
 3. `make check`.
 
-`make census` and `make lift` need capstone (`python3 -m venv toolchain/venv &&
-toolchain/venv/bin/pip install capstone`) and should be run with
-`PYTHON=toolchain/venv/bin/python`.
+`make census` needs capstone. `make lift` also needs Python 3.10+, Unicorn
+2.1 and a host C compiler (`CC`, default `cc`); Z3 is optional but finds
+more inputs and proves untested branch outcomes unreachable:
+`toolchain/venv/bin/pip install 'capstone>=5,<6' 'unicorn>=2.1,<2.2' z3-solver`.
+The Makefile uses `toolchain/venv/bin/python` when it exists. See the
+kickoff's `docs/lifting.md` for what `make lift` verifies.
 
 A function is done only when the bytes match; `make rom-c` then proves the
 whole cartridge still builds. See the kickoff's `docs/method.md`.

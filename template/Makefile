@@ -1,11 +1,11 @@
-PYTHON ?= python3
+PYTHON ?= $(shell [ -x toolchain/venv/bin/python ] && echo toolchain/venv/bin/python || echo python3)
 TOOLS  ?= tools
 ROM    ?= baserom.gba
 TOOLCHAIN ?= toolchain
 LIFT_MAX ?= 16384
 LIFT_ARGS ?=
 
-.PHONY: all setup rom units rom-units rom-c check progress lift lift-match census clean
+.PHONY: all setup rom units rom-units rom-c check progress lift lift-batch lift-match census clean
 all: rom-c
 
 setup:
@@ -34,6 +34,9 @@ progress:
 	$(PYTHON) $(TOOLS)/progress.py .
 
 lift:
+	$(PYTHON) $(TOOLS)/lift_all.py . $(LIFT_ARGS)
+
+lift-batch:
 	$(PYTHON) $(TOOLS)/batch_equiv.py . --max-size $(LIFT_MAX) $(LIFT_ARGS)
 
 lift-match:

@@ -22,6 +22,22 @@ class Unsupported(Exception):
     pass
 
 
+def is_armv4t_thumb(insn):
+    # ARM7TDMI Thumb formats (ARM DDI 0029G, figure 1-6).
+    # Capstone's Thumb mode also decodes instructions from later cores.
+    if insn.size == 4:
+        high, low = struct.unpack('<HH', insn.bytes)
+        return insn.mnemonic == 'bl' and high & 0xF800 == 0xF000 and low & 0xF800 == 0xF800
+    if insn.size != 2:
+        return False
+    word = int.from_bytes(insn.bytes, 'little')
+    if word & 0xFF00 == 0x4700:
+        return word & 0xFF87 == 0x4700
+    if word & 0xF000 == 0xB000:
+        return word & 0xFF00 == 0xB000 or word & 0xF600 == 0xB400
+    return word < 0xE800 and word & 0xFF00 != 0xDE00
+
+
 LOADS = {
     'ldr': ('unsigned int', False),
     'ldrh': ('unsigned short', False),
@@ -127,6 +143,8 @@ class Lifter:
             return lvalue_at(base, mem.disp, ctype, index, mem.scale or 1)
 
         for insn in self.md.disasm(code, addr):
+            if not is_armv4t_thumb(insn):
+                raise Unsupported(f'invalid ARMv4T Thumb encoding at 0x{insn.address:08X}')
             count += 1
             extent = insn.address + insn.size - addr
             m = insn.mnemonic

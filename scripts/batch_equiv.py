@@ -6,7 +6,6 @@ from collections import Counter
 import json
 import os
 import struct
-import sys
 
 from census import thumb_valid
 from lift_arm import lift_arm
@@ -14,8 +13,8 @@ from lift_cfg import CALL_CLOBBERS, ControlFlowLifter, Unsupported
 from match_function import compile_unit
 from split_rom import thumb_targets
 from verify_lift import (CODE, FIXTURE_MEMORY_ERROR, FILL_WORDS, INDIRECT_STUBS, Emulator,
-                         find_safe_callbacks, fixture_in_memory, indirect_inputs, inputs, uc,
-                         verification_callees)
+                          find_safe_callbacks, fixture_in_memory, in_mock_table, indirect_inputs,
+                          inputs, uc, verification_callees)
 
 
 def address(value):
@@ -59,15 +58,47 @@ def find_table_targets(rom, base):
     return vtable_targets, ptr_table_targets
 
 
-def can_decode_thumb(lifter, addr):
+def can_decode_thumb(lifter, addr, *, check_frame=False):
     try:
-        lifter.decode(addr, lifter.max_size)
+        graph, _, _ = lifter.decode(addr, lifter.max_size)
+        if check_frame:
+            lifter.frames(graph, addr)
         return True
     except Unsupported:
         return False
 
 
-def find_candidates(lifter, protected):
+def find_thumb_literals(lifter, entry, graph, occupied, end, *, corroborated=False):
+    literals = {}
+    for pc, step in sorted(graph.items()):
+        insn = step.insn
+        if step.arm_step is not None or insn.mnemonic != 'ldr':
+            continue
+        mem = insn.operands[1].mem
+        if insn.reg_name(mem.base) != 'pc':
+            continue
+        literal = lifter._lit_addr(insn, mem.disp)
+        if (lifter.base <= literal <= lifter.base + len(lifter.rom) - 4
+                and literal not in occupied and literal + 2 not in occupied):
+            literals.setdefault(literal, (entry, pc))
+    if not corroborated:
+        # With weaker entry evidence, only use the contiguous pool after the body.
+        trailing = {}
+        literal = (end + 3) & ~3
+        while literal in literals:
+            trailing[literal] = literals[literal]
+            literal += 4
+        literals = trailing
+    if literals:
+        try:
+            lifter.frames(graph, entry)
+        except Unsupported:
+            return {}
+    return {halfword: evidence for literal, evidence in literals.items()
+            for halfword in (literal, literal + 2)}
+
+
+def find_candidates(lifter, protected, *, literal_exclusions=None):
     rom, base = lifter.rom, lifter.base
     prologues = {base + off for off in range(0, len(rom) - 1, 2) if rom[off + 1] == 0xB5}
     targets = set(thumb_targets(rom, base))
@@ -76,7 +107,12 @@ def find_candidates(lifter, protected):
     for a in sorted(prologues | targets | vtables | ptr_tables):
         if not (base <= a < base + len(rom)) or intervals_match(protected, a, a + 2):
             continue
-        if thumb_valid(lifter.md, rom, base, a) or (a in vtables or a in ptr_tables or (a in prologues and a in targets)) and can_decode_thumb(lifter, a):
+        linear = thumb_valid(lifter.md, rom, base, a)
+        supported_target = a in vtables or a in ptr_tables or (a in prologues and a in targets)
+        # A linear walk can hit embedded data skipped by a real function.
+        # Require a valid frame when the only entry evidence is a prologue.
+        if (linear or (supported_target and can_decode_thumb(lifter, a))
+            or (a in prologues and can_decode_thumb(lifter, a, check_frame=True))):
             candidates[a] = [kind for kind, found in (
                 ('push-lr', prologues), ('bl-target', targets),
                 ('vtable', vtables), ('ptr-table', ptr_tables)) if a in found]
@@ -85,12 +121,19 @@ def find_candidates(lifter, protected):
     if candidates:
         code_end = max(code_end, max(a for a in candidates if a < base + 0x40000))
     covered = list(protected)
+    literal_halfwords = {}
     for a in sorted(candidates):
         if a >= code_end:
             break
         try:
             g, occ, tabs = lifter.decode(a, lifter.max_size)
-            covered.append((a, max(occ | tabs) + 2))
+            occupied = occ | tabs
+            end = max(occupied) + 2
+            covered.append((a, end))
+            literals = find_thumb_literals(lifter, a, g, occupied, end,
+                                           corroborated=a in prologues and a in targets)
+            for halfword, evidence in literals.items():
+                literal_halfwords.setdefault(halfword, evidence)
         except Unsupported:
             pass
     covered.sort()
@@ -114,10 +157,19 @@ def find_candidates(lifter, protected):
                 break
             try:
                 g, occ, tabs = lifter.decode(a, min(lifter.max_size, gap_end - a + 64))
-                size = max(occ | tabs) + 2 - a
+                occupied = occ | tabs
+                end = max(occupied) + 2
+                size = end - a
                 if size <= 0:
                     break
+                if a in literal_halfwords:
+                    if literal_exclusions is not None:
+                        literal_exclusions[a] = literal_halfwords[a]
+                    a += 2
+                    continue
                 candidates[a] = ['gap-scan']
+                for halfword, evidence in find_thumb_literals(lifter, a, g, occupied, end).items():
+                    literal_halfwords.setdefault(halfword, evidence)
                 a += size
                 skips = 0
             except Unsupported:
@@ -151,7 +203,36 @@ def fixture_cases(path):
     return fixtures
 
 
-def main():
+def seed_cases(path):
+    """Passing cases an earlier run kept, by address.
+
+    The lift may have changed since, so cases that no longer fit the fixture
+    rules are left out rather than rejected.
+    """
+    if not path:
+        return {}
+    seeds = {}
+    for a, cases in load_json(path).items():
+        kept = seeds.setdefault(address(a), [])
+        for case in cases:
+            args = tuple(address(n) for n in case['args'])
+            fill = case.get('fill', 0)
+            if isinstance(fill, list):
+                # A RAM pattern, such as ('word', 4), that the search chose.
+                fill = tuple(fill)
+                usable_fill = (len(fill) == 2 and fill[0] in ('byte', 'word')
+                               and isinstance(fill[1], int))
+            else:
+                usable_fill = fill in FILL_WORDS
+            memory = tuple((address(k), bytes.fromhex(v)) for k, v in case.get('memory', {}).items())
+            if (len(args) >= 4 and all(0 <= n <= 0xFFFFFFFF for n in args) and usable_fill
+                    and all(fixture_in_memory(a, len(data)) for a, data in memory)):
+                kept.append((args, fill, memory))
+    return seeds
+
+
+def main(argv=None, *, discovered=None, emulator=Emulator, sample_inputs=inputs,
+         thumb_state_fallback=None, accept_byte_match=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('project')
     parser.add_argument('--only', help='comma-separated addresses, including already matched functions')
@@ -160,11 +241,12 @@ def main():
     parser.add_argument('--samples', type=int, default=192, help='automatic input cases per function')
     parser.add_argument('--steps', type=int, default=8000, help='instruction budget per execution')
     parser.add_argument('--cases-json', help='extra input vectors and initial memory by address')
+    parser.add_argument('--seed-cases', help='passing cases an earlier run kept, by address')
     parser.add_argument('--output-dir', default='build/lift_equiv',
                         help='directory for generated C and the report, relative to the project')
     parser.add_argument('--emit-only', action='store_true', help='emit C without executing it')
     parser.add_argument('--byte-match', action='store_true', help='also test original compiler bytes')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if min(args.max_size, args.samples, args.steps) < 1 or (args.limit is not None and args.limit < 0):
         parser.error('limits must be positive')
     if uc is None and not args.emit_only:
@@ -202,6 +284,10 @@ def main():
         thumb_stack_args = {address(a): count for a, count in cfg.get('thumb_stack_args', {}).items()}
         stack_call_widths = {address(a): tuple(widths)
                              for a, widths in cfg.get('thumb_stack_call_widths', {}).items()}
+        step_budgets = {address(a): budget for a, budget
+                        in cfg.get('thumb_verification_step_budgets', {}).items()}
+        if any(type(budget) is not int or budget < 1 for budget in step_budgets.values()):
+            raise ValueError('Thumb verification step budgets must be positive integers')
         callback_arities = {address(a): count
                             for a, count in cfg.get('thumb_callback_arities', {}).items()}
         lifter = ControlFlowLifter(rom, base, wide_callees, indirect_registers,
@@ -218,6 +304,7 @@ def main():
         for addr, regs in cfg.get('thumb_callee_args', {}).items():
             lifter.call_summaries[address(addr)] = (tuple(regs), CALL_CLOBBERS)
         fixtures = fixture_cases(args.cases_json)
+        seeds = seed_cases(args.seed_cases)
         default_cases = os.path.join(config, 'equiv_cases.json')
         if os.path.isfile(default_cases):
             for addr, cases in fixture_cases(default_cases).items():
@@ -257,7 +344,7 @@ def main():
                 veneer_lifts[entry] = lift
                 if not lift['stack_args']:
                     lifter.call_summaries[entry] = (lift['entry_args'], CALL_CLOBBERS)
-        runner = None if args.emit_only else Emulator(rom, base, copies, lifter.callback_inputs)
+        runner = None if args.emit_only else emulator(rom, base, copies, lifter.callback_inputs)
         safe_callbacks = find_safe_callbacks(rom, base)
         if runner and any(runner.overlaps_executable(a, len(data)) for cases in fixtures.values()
                           for _, _, memory in cases for a, data in memory):
@@ -267,7 +354,7 @@ def main():
     if args.only:
         candidates = dict.fromkeys(sorted({address(a) for a in args.only.split(',')}), ['requested'])
     else:
-        candidates = find_candidates(lifter, merged)
+        candidates = find_candidates(lifter, merged) if discovered is None else discovered
         candidates.update((a, ['startup-arm']) for a in arm_entries)
         candidates.update((a, ['rom-arm']) for a in rom_arm_entries)
         for addr in veneers:
@@ -284,10 +371,16 @@ def main():
     results = []
     counts = Counter()
     reachable_calls = {address(target) for unit in functions for target in unit.get('callees', {}).values()}
+    # The progress log lets a caller resume past an entry that crashes the
+    # emulator process: each entry is logged when it starts and when it ends.
+    progress = open(os.path.join(output, 'progress.jsonl'), 'w')
     for n, addr in enumerate(entries, 1):
+        progress.write(json.dumps({'start': '0x%08X' % addr}) + '\n')
+        progress.flush()
         name = 'func_%08X' % addr
         arm_mode = addr in arm_entries or addr in rom_arm_entries
         veneer = addr in veneers
+        steps = args.steps if arm_mode or veneer else max(args.steps, step_budgets.get(addr, 0))
         record = {'name': name, 'address': '0x%08X' % addr,
                   'mode': 'arm' if arm_mode else 'thumb'}
         results.append(record)
@@ -363,13 +456,19 @@ def main():
                     extra = ([(values + (0,) * stack_args, fill, memory)
                               for values, fill, memory in indirect_inputs(safe_callbacks, lift['constants'])]
                              if lift.get('indirect_sites') else [])
-                    cases = custom + extra + [
+                    # Cases an earlier run kept come first, so what it
+                    # covered is checked again before the search starts.
+                    argument_count = 4 + stack_args
+                    kept = [case for case in seeds.get(addr, ()) if len(case[0]) == argument_count]
+                    cases = kept + custom + extra + [
                         (values + (0,) * stack_args, fill, memory)
-                        for values, fill, memory in inputs(lift['constants'], args.samples, bool(copies))]
-                    record.update(runner.verify(addr, lift, compiled, cases, args.steps))
+                        for values, fill, memory in sample_inputs(lift['constants'], args.samples, bool(copies))]
+                    record.update(runner.verify(addr, lift, compiled, cases, steps))
                     if record['status'] == 'verified':
                         reachable_calls.update(address(target) for target in lift['callees'].values())
-            if args.byte_match and not (arm_mode or veneer):
+            check_exact = (accept_byte_match and runner
+                           and record['status'] not in ('verified', 'mismatch'))
+            if (args.byte_match or check_exact) and not (arm_mode or veneer):
                 linked = dict(lift['callees'])
                 if lift.get('indirect_sites'):
                     linked.update(indirect_thunks)
@@ -378,10 +477,53 @@ def main():
                 ref = rom[addr - base:addr - base + lift['size']]
                 record['byte_match'] = bool(built and built[:len(ref)] == ref
                                             and built[len(ref):] in (b'', b'\0\0', b'\xC0\x46'))
+                if check_exact and record['byte_match']:
+                    record.update(status='verified', verification='byte-match')
+                    # Matching bytes need no assumption about callees.
+                    record.pop('mocked_callees', None)
+                    reachable_calls.update(address(target) for target in lift['callees'].values())
+        if (runner and thumb_state_fallback and not (arm_mode or veneer)
+                and record['status'] != 'verified'):
+            # Cases an earlier run kept come first here too, except those
+            # that replace callees, which the state verifier does not model.
+            state_seeds = [case for case in seeds.get(addr, ())
+                           if not any(in_mock_table(a, len(data)) for a, data in case[2])]
+            source, state_result = thumb_state_fallback(
+                lifter, addr, bound, copies, state_seeds + fixtures.get(addr, []), sample_inputs,
+                args.samples, steps, output, record)
+            usable_state = (
+                state_result['status'] == 'verified'
+                or (state_result['status'] == 'partial'
+                    and record['status'] not in ('partial', 'inconclusive'))
+                or (state_result['status'] == 'unexercised' and 'source' not in record)
+            )
+            # Over an ABI lift that differs from the ROM, a state lift that is
+            # not verified still replaces it: it makes no claim of equivalence.
+            # A verified state lift must pass the input that showed the ABI
+            # difference.
+            if (source is not None and usable_state
+                    and (record['status'] != 'mismatch' or state_result.get('replayed_abi_mismatch')
+                         or state_result['status'] in ('partial', 'unexercised'))):
+                with open(os.path.join(output, name + '.c'), 'w') as f:
+                    f.write(source)
+                record.pop('source', None)
+                results[-1] = record = {
+                    'name': name, 'address': record['address'], 'mode': 'thumb',
+                    'source': name + '.c', 'abi_lift': record, **state_result,
+                }
+                if record['status'] == 'verified':
+                    reachable_calls.update(address(target) for target in record['callees'].values())
+            else:
+                record['state_lift'] = state_result
+        if steps != args.steps:
+            record['verification_steps'] = steps
         counts[record['status']] += 1
+        progress.write(json.dumps({'done': record}) + '\n')
+        progress.flush()
         if n % 100 == 0:
-            print('%d/%d processed, %d behavior-verified' % (n, len(entries), counts['verified']),
+            print('%d/%d processed, %d verified' % (n, len(entries), counts['verified']),
                   flush=True)
+    progress.close()
     for addr, record in zip(entries, results):
         record['discovery'] = candidates[addr] + (['recognized-caller'] if addr in reachable_calls else [])
     report = {'counts': dict(sorted(counts.items())),

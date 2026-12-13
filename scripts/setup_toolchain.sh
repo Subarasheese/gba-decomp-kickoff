@@ -77,10 +77,13 @@ if [ "${MINIMAL:-0}" != 1 ] && [ ! -x "$DEST/wibo" ]; then
   fi
 fi
 
-# --- optional: capstone venv for the survey -------------------------------
-if [ "${MINIMAL:-0}" != 1 ] && [ ! -x "$DEST/venv/bin/python" ]; then
-  python3 -m venv "$DEST/venv" 2>/dev/null || true
-  [ -x "$DEST/venv/bin/pip" ] && "$DEST/venv/bin/pip" -q install capstone 2>/dev/null || true
+# --- optional: Python venv for the survey and the lifter -------------------
+# Capstone decodes for the survey, Unicorn runs the equivalence checks, and
+# Z3 extends the input search and proves untested branch outcomes unreachable.
+if [ "${MINIMAL:-0}" != 1 ]; then
+  [ -x "$DEST/venv/bin/python" ] || python3 -m venv "$DEST/venv" 2>/dev/null || true
+  [ -x "$DEST/venv/bin/pip" ] && "$DEST/venv/bin/pip" -q install \
+    'capstone>=5,<6' 'unicorn>=2.1,<2.2' z3-solver 2>/dev/null || true
 fi
 
 cat > "$DEST/env.sh" <<EOF

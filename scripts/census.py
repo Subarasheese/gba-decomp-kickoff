@@ -16,8 +16,9 @@ try:
     from capstone import Cs, CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_THUMB
 except ImportError:
     Cs = None
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
 import split_rom
+from lift_thumb import is_armv4t_thumb
 
 
 def thumb_valid(md, rom, base, addr, limit=2048):
@@ -26,7 +27,7 @@ def thumb_valid(md, rom, base, addr, limit=2048):
         return False
     prev = None
     for insn in md.disasm(rom[off:off + limit], addr):
-        if insn.size == 4 and insn.mnemonic not in ('bl', 'blx'):
+        if not is_armv4t_thumb(insn):
             return False
         if insn.mnemonic == 'bx' and insn.op_str == 'lr':
             return True

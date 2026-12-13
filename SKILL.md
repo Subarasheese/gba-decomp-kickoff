@@ -113,7 +113,34 @@ unit, checks each against the ROM, overlays it, and requires the final image to
 be byte-identical. A decompiled function whose compiled size differs cannot be
 dropped in; shrink it (step 7 of dc-decomp-kickoff) or leave it as bytes.
 
-## Step 6 — Progress
+## Step 6 — Lift and verify equivalence (optional, whole cartridge)
+
+Byte matching proves one function at a time. To get every function to
+behaviorally equivalent C first, for a port or as matching drafts:
+
+```sh
+toolchain/venv/bin/pip install 'capstone>=5,<6' 'unicorn>=2.1,<2.2' z3-solver
+make lift LIFT_ARGS='--jobs 8'
+make lift LIFT_ARGS='--seed-cases build/lift_all/seed_cases.json --output build/lift_2'
+```
+
+* Read `build/lift_all/report.json`: `counts_outermost` is the headline,
+  and each function records its coverage, `missing_edges`, and
+  `concolic_missing` (why the search could not reach them).
+* `verified` means at least four agreeing inputs, every reachable branch
+  outcome covered, and every replaced callee verified too. It is
+  behavioral equivalence, never a byte match: report it as such.
+* For a function the search cannot reach, write a fixture in
+  `config/equiv_cases.json` (args, initial memory, mock-table words)
+  instead of loosening the verifier.
+* Keep a union of every run's `seed_cases.json` and pass it to the next
+  run, so coverage never regresses when the search changes.
+* Never accept a lift with status `mismatch`. It is a real behavioral
+  difference, or a verifier bug to fix.
+
+Details are in `docs/lifting.md`.
+
+## Step 7 — Progress
 
 `make progress` prints:
 
@@ -122,7 +149,7 @@ dropped in; shrink it (step 7 of dc-decomp-kickoff) or leave it as bytes.
 * split coverage (`config/units.json`) and library members,
 * the compiler and its evidence line.
 
-## Step 7 — Optional Native PC Port & Verification
+## Step 8 — Optional Native PC Port & Verification
 
 Once lifted/decompiled C covers the executable ROM, `template/port/` + `scripts/gen_port.py` can compile the game natively for the host CPU (SDL3 + OpenGL, zero CPU emulation):
 
