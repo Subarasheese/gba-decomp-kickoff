@@ -4,8 +4,9 @@
 Usage:
   match_function.py PROJECT [--function NAME] [--all]
 
-Reads PROJECT/config/compiler.json (tool paths) and
-PROJECT/config/functions.json (units). A unit looks like:
+Reads PROJECT/config/compiler.json (tool paths; optional "cpp") and
+PROJECT/config/functions.json (units). Every source is preprocessed
+first (config "cpp", else clang, else cpp). A unit looks like:
 
   {
     "name": "queue_push",
@@ -24,6 +25,21 @@ import sys, os, json, subprocess, tempfile, shutil
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def preprocessor(root, cfg):
+    """The C preprocessor: config "cpp" if set, else clang, else cpp. Include
+    paths are the project's include/ and src/."""
+    includes = ["-I" + os.path.join(root, d) for d in ("include", "src")
+                if os.path.isdir(os.path.join(root, d))]
+    if cfg.get("cpp"):
+        cpp = cfg["cpp"] if os.path.isabs(cfg["cpp"]) or not os.path.exists(os.path.join(root, cfg["cpp"])) \
+            else os.path.join(root, cfg["cpp"])
+        return [cpp, "-P", *includes]
+    if shutil.which("clang"):
+        return ["clang", "--target=arm-none-eabi", "-mcpu=arm7tdmi", "-mthumb", "-std=gnu89",
+                "-E", "-P", *includes]
+    return ["cpp", "-P", "-undef", "-traditional-cpp", *includes]
 
 
 def compile_unit(root, cfg, unit, keep=False, source_text=None):
@@ -53,10 +69,17 @@ def compile_unit(root, cfg, unit, keep=False, source_text=None):
         elf = os.path.join(tmp, "a.elf")
         binout = os.path.join(tmp, "a.bin")
         lds = os.path.join(tmp, "l.ld")
+        # agbcc has no preprocessor of its own (#define, #include, //
+        # comments): every source goes through one first.
+        i = os.path.join(tmp, "a.i")
+        r = run([*preprocessor(root, cfg), "-o", i, src])
+        if r.returncode:
+            return None, "preprocessor failed:\n" + (r.stderr or r.stdout)
+        src = i
         r = run([agbcc, *flags, "-o", s, src])
         if r.returncode or not os.path.exists(s):
             return None, "agbcc failed:\n" + (r.stderr or r.stdout)
-        r = run([asm, "-mthumb-interwork", "-o", o, s])
+        r = run([asm, "-mcpu=arm7tdmi", "-mthumb-interwork", "-o", o, s])
         if r.returncode:
             return None, "assembler failed:\n" + r.stderr
         objs = [o]
@@ -70,7 +93,7 @@ def compile_unit(root, cfg, unit, keep=False, source_text=None):
             callee_source = os.path.join(tmp, "callees.s")
             with open(callee_source, 'w') as f:
                 f.write("\n".join(lines) + "\n")
-            r = run([asm, "-mthumb-interwork", "-o", co, callee_source])
+            r = run([asm, "-mcpu=arm7tdmi", "-mthumb-interwork", "-o", co, callee_source])
             if r.returncode:
                 return None, "callee assembly failed:\n" + r.stderr
             objs.append(co)
