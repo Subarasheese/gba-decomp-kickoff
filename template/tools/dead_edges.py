@@ -18,15 +18,18 @@ emulator, that no interrupt changes memory while the function runs.
 """
 from capstone import arm_const
 
+import time
+
 try:
     import z3
 except ImportError:  # the proofs are optional
     z3 = None
 
 # Paths grow backwards up to this many instructions.
-MAX_PATH = 48
-# Satisfiability checks for one outcome before it gives up.
-MAX_CHECKS = 96
+MAX_PATH = 160
+# Satisfiability checks, and seconds, for one outcome before it gives up.
+MAX_CHECKS = 400
+MAX_SECONDS = 60
 # Milliseconds for one check.
 CHECK_TIMEOUT = 2000
 
@@ -483,11 +486,12 @@ def prove_dead(edge, *, rom, base, graph, states, entry):
         for successor in step.successors:
             predecessors.setdefault(successor, []).append(at)
     checks = 0
+    deadline = time.monotonic() + MAX_SECONDS
     pending = [(pc,)]
     while pending:
         sequence = pending.pop()
         checks += 1
-        if checks > MAX_CHECKS:
+        if checks > MAX_CHECKS or time.monotonic() > deadline:
             return False
         if not satisfiable(rom, base, graph, states, sequence, target):
             continue

@@ -14,6 +14,7 @@ verifier runs it and compares the original with the compiled C as usual.
 """
 
 from collections import deque
+import struct
 from itertools import combinations
 import os
 import random
@@ -217,6 +218,10 @@ class Tracer:
         # Mock table words whose callee ran: they change only as whole words.
         self.words = set()
         self.wild = []
+        # RAM bytes the routine used before the latest replaced call, by
+        # that call's number: read again, they are what the callee stored.
+        self.replaced = 0
+        self.stale = {}
         # Writes and loads through input pointers, for aliasing proposals.
         self.writes = []
         self.pointer_loads = []
@@ -251,7 +256,13 @@ class Tracer:
             return None
         for index in range(width):
             byte = address + index
-            if byte in self.shadow:
+            if byte in self.stale:
+                call = self.stale.pop(byte)
+                key = ('ms', call, byte)
+                part = op('zext', leaf(key, data[index]), 8)
+                self.shadow[byte] = part
+                self.initial[key] = data[index]
+            elif byte in self.shadow:
                 part = self.shadow[byte]
                 if part is None:
                     part = data[index]
@@ -296,6 +307,17 @@ class Tracer:
             self.writes.append((len(self.records), address))
         for byte in range(address, address + size):
             self.shadow[byte] = None
+            self.stale.pop(byte, None)
+
+    def replaced_call(self):
+        """A replaced callee returned: what it may have stored in the RAM
+        used so far becomes an input, on the next read of each byte."""
+        call, self.replaced = self.replaced, self.replaced + 1
+        if call >= MOCK_STORE_SLOTS:
+            return
+        for byte in self.shadow:
+            if self.fixture(byte, 1) and not MOCK_STORES - 0x800 <= byte < MOCK_STORES + 0x800:
+                self.stale[byte] = call
 
     # -- instruction stepping -------------------------------------------
     def step(self, uc, pc, size, cpsr_reg, reg_ids):
@@ -338,6 +360,7 @@ class Tracer:
             for index in range(width):
                 part = op('zext', op('lshr', node, 8 * index), 8)
                 self.shadow[address + index] = part
+                self.stale.pop(address + index, None)
         for index in range(16):
             if index in outputs:
                 node = outputs[index]
@@ -644,6 +667,14 @@ EXACT_PER_OUTCOME = 2
 MOCK_EXTRA = 32
 LATE_LIMIT = 512
 POINTER_CHAIN = 6
+# A replaced callee can also store chosen bytes, which the caller then reads
+# again. The mock table holds those stores from MOCK_STORES on, one entry per
+# byte: the replaced call's number plus one (zero ends the list), the byte,
+# two zero bytes and the address. They apply at once on both sides, as the
+# callee's writes would.
+MOCK_STORES = 0x0F100800
+MOCK_STORE_SLOTS = 64
+STORE_ENTRY = struct.Struct('<BBHI')
 ALIAS_WRITES = 512
 ALIAS_LOADS = 512
 ALIAS_SITES = 3
@@ -1065,6 +1096,10 @@ WORDS = 'words'
 
 def case_from(env, args, fill, memory, base, merge):
     new_args = tuple(env.get(('r', i), arg) if i < 4 else arg for i, arg in enumerate(args))
+    stores = {(key[1], key[2]): number & 0xFF for key, number in env.items()
+              if isinstance(key, tuple) and key[0] == 'ms' and number != base.get(key)}
+    if stores:
+        memory = with_stores(memory, stores, merge)
     changes = {key: number for key, number in env.items()
                if not isinstance(key, tuple) and number != base.get(key)}
     # A mock table word that stood for a callee's result changes as a whole.
@@ -1085,6 +1120,31 @@ def case_from(env, args, fill, memory, base, merge):
         else:
             spans.append((address, bytes((number,))))
     return new_args, fill, merge(memory, spans)
+
+
+def stores_in(memory):
+    """The replaced callees' stores a case sets, by call and address."""
+    table = bytearray(MOCK_STORE_SLOTS * STORE_ENTRY.size)
+    for address, data in memory:
+        start = max(address, MOCK_STORES)
+        end = min(address + len(data), MOCK_STORES + len(table))
+        if start < end:
+            table[start - MOCK_STORES:end - MOCK_STORES] = data[start - address:end - address]
+    stores = {}
+    for slot in range(MOCK_STORE_SLOTS):
+        call, value, _, target = STORE_ENTRY.unpack_from(table, slot * STORE_ENTRY.size)
+        if not call:
+            break
+        stores[(call - 1, target)] = value
+    return stores
+
+
+def with_stores(memory, stores, merge):
+    combined = {**stores_in(memory), **stores}
+    entries = sorted(combined.items())[:MOCK_STORE_SLOTS]
+    data = b''.join(STORE_ENTRY.pack(call + 1, value, 0, target)
+                    for (call, target), value in entries)
+    return merge(memory, [(MOCK_STORES, data)])
 
 
 def overlay(memory, replacements):

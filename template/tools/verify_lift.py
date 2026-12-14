@@ -7,9 +7,9 @@ import struct
 from typing import NamedTuple
 
 try:
-    from concolic import ConcolicSearch
+    from concolic import MOCK_STORE_SLOTS, MOCK_STORES, STORE_ENTRY, ConcolicSearch
 except ImportError:
-    from concolic import ConcolicSearch
+    from concolic import MOCK_STORE_SLOTS, MOCK_STORES, STORE_ENTRY, ConcolicSearch
 
 try:
     import unicorn as uc
@@ -105,6 +105,9 @@ STACK_LIMIT = STACK + 0x1000
 # Results for callees the verifier replaces, one word per register result in
 # call order. A case enables this by supplying memory here.
 MOCK_TABLE = 0x0F100000
+# Cartridge EEPROM, which save drivers reach by DMA3 one bit per unit.
+EEPROM = 0x0D000000
+EEPROM_END = 0x0E000000
 MOCK_SIZE = 0x1000
 MOCK_JUNK = 0xC10B0000
 # Mock table words a case supplies, so the input search can choose the
@@ -962,6 +965,20 @@ class Emulator:
             self.awaited.append((return_pc, INDIRECT_EFFECTS[0], None))
         return False
 
+    def apply_mock_stores(self):
+        """Write the bytes the case lets this replaced call store in RAM.
+        The same writes happen on both sides, as a callee's would."""
+        call, self.replaced = self.replaced, self.replaced + 1
+        if self.tracer is not None:
+            self.tracer.replaced_call()
+        table = bytes(self.uc.mem_read(MOCK_STORES, MOCK_STORE_SLOTS * STORE_ENTRY.size))
+        for slot in range(MOCK_STORE_SLOTS):
+            number, value, _, target = STORE_ENTRY.unpack_from(table, slot * STORE_ENTRY.size)
+            if not number:
+                break
+            if number == call + 1 and fixture_in_ram(target, 1):
+                self.uc.mem_write(target, bytes((value,)))
+
     def mock_call(self, target, return_pc, effects=None):
         """Return from a callee at once with results from the mock table.
 
@@ -974,7 +991,7 @@ class Emulator:
         """
         results, clobbers = effects or self.call_effects[target]
         address = MOCK_TABLE + 4 * self.mocked
-        if address + 4 * max(results, 1) > MOCK_TABLE + MOCK_SIZE:
+        if address + 4 * max(results, 1) > MOCK_STORES:
             self.abort('mock table exhausted')
             return False
         word = struct.unpack_from('<I', self.uc.mem_read(address, 4))[0]
@@ -985,6 +1002,7 @@ class Emulator:
             return False
         self.links.pop()
         self.mock_targets.add(target)
+        self.apply_mock_stores()
         self.uc.reg_write(arm.UC_ARM_REG_LR, return_pc | 1)
         for index, name in enumerate(clobbers):
             self.uc.reg_write(GENERAL_REGS[int(name[1:])], MOCK_JUNK + 0x100 * self.mocked + index)
@@ -1081,10 +1099,17 @@ class Emulator:
         dest_lo, dest_hi = min(dest, dest_end), max(dest, dest_end) + width
         stack_dest = self.dma_stack_write_allowed(dest_lo, dest_hi)
         display_dest = any(start <= dest_lo < dest_hi <= end for start, end in DISPLAY_DMA_RANGES)
-        if ((not (rom_source or latched_source) and stack_source is None
+        # The EEPROM takes bit 0 of each unit written and gives one bit per
+        # unit read. Its contents come from the run's RAM fill, so the cases
+        # see different saves; the bits each side sends are compared.
+        eeprom_source = EEPROM <= lo < hi <= EEPROM_END
+        eeprom_dest = EEPROM <= dest_lo < dest_hi <= EEPROM_END
+        if ((not (rom_source or latched_source or eeprom_source) and stack_source is None
              and not fixture_in_ram(lo, hi - lo))
                 or (rom_source and source_mode != 0)
-                or (not (stack_dest or display_dest) and not fixture_in_ram(dest_lo, dest_hi - dest_lo))
+                or (not (stack_dest or display_dest or eeprom_dest)
+                    and not fixture_in_ram(dest_lo, dest_hi - dest_lo))
+                or (eeprom_source and eeprom_dest)
                 or self.overlaps_executable(dest_lo, dest_hi - dest_lo)):
             self.unmodeled('DMA3 transfer outside supported memory')
             self.dma3[DMA3_CONTROL] = control & ~0x8000
@@ -1105,10 +1130,21 @@ class Emulator:
                 # halfword store selects the latch lane by destination.
                 lane = dest & 2 if width == 2 else 0
                 data = self.dma_transfer_latch[lane:lane + width]
+            elif eeprom_source:
+                bit = (self.fill_word >> (self.eeprom_bits % 32)) & 1
+                self.eeprom_bits += 1
+                data = bit.to_bytes(width, 'little')
+                self.trace.append(('eeprom-read', width))
+                self.dma_transfer_latch = data * (4 // width)
             else:
                 data = bytes(self.uc.mem_read(source, width))
                 self.trace.append(('dma-read', self.normalize_word(source), width))
                 self.dma_transfer_latch = data * (4 // width)
+            if eeprom_dest:
+                self.trace.append(('eeprom-write', data[0] & 1))
+                source += source_step
+                dest += dest_step
+                continue
             if display_dest:
                 for offset in range(0, width, 2):
                     register = dest + offset
@@ -1415,6 +1451,8 @@ class Emulator:
         if self.mocking:
             emu.mem_write(MOCK_TABLE, bytes(MOCK_SIZE))
         self.mocked = 0
+        self.replaced = 0
+        self.eeprom_bits = 0
         self.mock_targets = set()
         self.awaited = []
         for address, data in memory:
@@ -1688,11 +1726,12 @@ class Emulator:
                 break
             valid.add((args, fill, memory))
             # The cases that first covered each outcome, plainly if any did,
-            # and enough to verify, are kept for the next run to replay.
+            # and enough to verify, are kept for the next run to replay. A
+            # case that covers a new outcome is kept even past SEED_CASES, so
+            # replayed cases cannot crowd out the ones the search found.
             reached = edges & wanted
-            if len(seeds) < SEED_CASES and (
-                    len(seeds) < MIN_VALID or reached - seeded
-                    or not self.mock_targets and reached - seeded_plain):
+            if (reached - seeded or not self.mock_targets and reached - seeded_plain
+                    or len(seeds) < min(MIN_VALID, SEED_CASES)):
                 seeds.append((args, fill, memory))
                 seeded.update(reached)
                 if not self.mock_targets:

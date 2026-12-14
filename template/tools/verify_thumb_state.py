@@ -183,7 +183,7 @@ class ThumbStateEmulator(Emulator):
         return (step is not None and not step.successors and not self.links
                 and self.uc.reg_read(arm_const.UC_ARM_REG_PC) not in graph)
 
-    def verify(self, entry, contract, graph, function, cases, steps, replay):
+    def verify(self, entry, contract, graph, function, cases, steps, replay, seeds_in=()):
         self.function = function
         wanted = {(pc, target) for pc, targets in contract['branch_outcomes'].items()
                   for target in targets}
@@ -209,8 +209,9 @@ class ThumbStateEmulator(Emulator):
 
         def replay_case(case, lazy):
             args, fill, memory = case
-            args += (0,) * (4 + stack_words - len(args))
-            self.run_case(entry, args, fill, memory, contract, graph, steps, stack_words,
+            words = max(stack_words, len(args) - 4)
+            args += (0,) * (4 + words - len(args))
+            self.run_case(entry, args, fill, memory, contract, graph, steps, words,
                           lazy=lazy)
 
         concolic = ConcolicSearch(self, replay_case, graph, fixture_in_ram,
@@ -220,6 +221,10 @@ class ThumbStateEmulator(Emulator):
         seeded_cases = set()
         # The cases that first covered each outcome, for the next run.
         seeds, seeded = [], set()
+        # Cases an earlier run kept come once the search is done, so they
+        # only add to what it covers and do not change what it tries.
+        kept = deque(seeds_in)
+        kept_replays = 0
         while True:
             if pending_cases:
                 case = pending_cases.popleft()
@@ -227,23 +232,27 @@ class ThumbStateEmulator(Emulator):
                 case = search.next_case(wanted - covered, bool(valid))
                 if case is None and covered != wanted:
                     case = concolic.next_case(wanted - covered)
+                if case is None and kept:
+                    case = kept.popleft()
+                    kept_replays += 1
             else:
                 case = None
             if case is None:
                 break
             args, fill, memory = case
+            words = stack_words
             if len(args) > 4 + stack_words:
-                # A kept case from an earlier run that needed caller stack words.
-                stack_words = contract['stack_args'] = len(args) - 4
-            args += (0,) * (4 + stack_words - len(args))
+                # A kept case that needed caller stack words gets them, alone.
+                words = len(args) - 4
+            args += (0,) * (4 + words - len(args))
             stack_word = 0
             error, edges = self.run_case(entry, args, fill, memory, contract, graph, steps,
-                                         stack_words)
+                                         words)
             if self.read_stack_seed and not (error or self.difference or edges & impossible):
                 initial_edges, initial_visits = edges, self.visited
                 stack_word = STACK_REPLAY_WORD
                 error, edges = self.run_case(entry, args, fill, memory, contract, graph, steps,
-                                             stack_words, stack_word)
+                                             words, stack_word)
                 if not (error or self.difference or edges & impossible):
                     edges &= initial_edges
                     self.visited &= initial_visits
@@ -264,9 +273,9 @@ class ThumbStateEmulator(Emulator):
             if len(valid) < 4 or covered != wanted or reachable - visited:
                 search.observe(self, case, edges & wanted, error)
             tolerated_case = False
-            if error in TOLERATED_FAULTS and self.required_stack_words <= stack_words:
+            if error in TOLERATED_FAULTS and self.required_stack_words <= words:
                 retry_error, retry_edges = self.run_case(entry, args, fill, memory, contract,
-                                                         graph, steps, stack_words, lazy=True)
+                                                         graph, steps, words, lazy=True)
                 if self.difference is not None:
                     result.update(status='mismatch', reason='architectural state differs',
                                   input=[f'0x{x:08X}' for x in args], fill=fill,
@@ -274,7 +283,7 @@ class ThumbStateEmulator(Emulator):
                                   tolerant_memory=True, **self.difference)
                     break
                 if not (retry_error or retry_edges & impossible or self.read_stack_seed
-                        or self.required_stack_words > stack_words):
+                        or self.required_stack_words > words):
                     error, edges = None, retry_edges
                     tolerated += 1
                     tolerated_case = True
@@ -282,7 +291,7 @@ class ThumbStateEmulator(Emulator):
                     tolerant_errors[retry_error] += 1
             concolic.observe(case, edges, error is None and tolerated_case, error)
             if error:
-                if self.required_stack_words > stack_words:
+                if self.required_stack_words > words:
                     stack_words = contract['stack_args'] = self.required_stack_words
                     pending_cases.appendleft(case)
                     generated = stack_argument_cases(stack_words, contract['constants'])
@@ -301,7 +310,8 @@ class ThumbStateEmulator(Emulator):
             if stack_word:
                 seeded_cases.add(valid_case)
             replayed |= case == replay
-            if len(seeds) < SEED_CASES and (len(seeds) < 4 or edges & wanted - seeded):
+            # A case that covers a new outcome is kept even past SEED_CASES.
+            if edges & wanted - seeded or len(seeds) < min(4, SEED_CASES):
                 seeds.append(valid_case)
                 seeded.update(edges & wanted)
             covered.update(edges & wanted)
@@ -353,6 +363,8 @@ class ThumbStateEmulator(Emulator):
             result['replayed_abi_mismatch'] = replayed
         if seeded_cases:
             result['stack_seed_replays'] = len(seeded_cases)
+        if kept_replays:
+            result['kept_case_replays'] = kept_replays
         result['caller_stack_words'] = stack_words
         if seeds:
             result['seed_cases'] = [
@@ -396,7 +408,7 @@ class ThumbStateFallback:
         self.emulator = None
 
     def __call__(self, lifter, entry, bound, copies, custom, sample_inputs, samples, steps,
-                 output, prior):
+                 output, prior, seeds=()):
         try:
             graph, occupied, tables, source = lift_thumb_state(lifter, entry, bound)
         except Unsupported as exc:
@@ -434,7 +446,8 @@ class ThumbStateFallback:
                       tuple((int(addr, 16), bytes.fromhex(data))
                             for addr, data in prior['memory'].items()))
             cases.insert(0, replay)
-        result = self.emulator.verify(entry, contract, graph, function, cases, steps, replay)
+        result = self.emulator.verify(entry, contract, graph, function, cases, steps, replay,
+                                      seeds)
         result.update(backend='thumb-state', size=max(occupied | tables) + 2 - entry,
                       instructions=len(graph), stack_args=count,
                       callees={f'func_{pc:08X}': f'0x{pc:08X}'

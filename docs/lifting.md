@@ -65,6 +65,29 @@ build, such as an interpreter whose script lives behind several pointers.
 A fixture can set words of the mock table at `0x0F100000`, which replace
 callees as the search does (below).
 
+## Large functions and far jumps
+
+GCC turns a branch that `b` cannot reach (more than 2 KB away) into `bl`.
+It does this only in a function that saved `lr`. Read as a call, such a
+`bl` sends the decoder into the literal pool after it, so the whole
+function fails to decode, and its target, often the shared epilogue, is
+lifted as a "function" of its own. The decoder treats a far `bl` as a jump
+when the function's first instruction pushes `lr`, the target is more than
+2 KB away, and one of these holds:
+
+* The target is a shared tail of the caller's frame: followed on its own,
+  every path returns with the stack pointer above its entry value, popping
+  a frame it never pushed. A real callee always restores the stack pointer.
+* The target is an instruction the function already reaches by ordinary
+  control flow, such as a jump back to the top of a loop.
+* Decoding failed, and the `bl` is followed by literal-pool padding
+  (halfword 0, which no compiler emits as code) or by a word the function
+  loads as a literal. GCC places a pool only after an unconditional jump.
+
+Discovery drops a candidate whose only evidence is a `bl` when it is such
+a shared tail, or when another function jumps into it. `thumb_long_branches`
+in `config/compiler.json` still adds branches the rules miss.
+
 ## What "verified" means
 
 * At least four distinct passing inputs.
@@ -111,6 +134,11 @@ uncovered goes to a **concolic search** (`concolic.py`):
 * Finally Z3 (`smt.py`) solves each remaining condition exactly on the runs
   that reached it. It prefers the solution nearest the run's own inputs.
 
+DMA transfers to and from the cartridge EEPROM (`0x0D000000`) are
+modeled one bit per unit: a write sends bit 0 of each unit, and a read
+returns bits of the fill word. That lets save drivers' request and read
+paths run.
+
 The display moves on as a routine runs: each read of `VCOUNT` sees the next
 scanline, wrapping after 228. So a loop that waits for a scanline, as
 sound drivers do at init, terminates in the emulator.
@@ -135,6 +163,15 @@ with `r0`–`r3` and `r12` clobbered, as for any call the C makes through a
 function pointer. This reaches script interpreters whose handlers would
 otherwise run on unset memory.
 
+A replaced callee can also store bytes in RAM. The mock table lists these
+stores from `0x0F100800`, one 8-byte entry per byte: the number of the
+replaced call plus one, the byte, a zero halfword and the address. They are
+written as the call returns, on both sides alike, as the callee's own writes
+would be. For the search, each RAM byte the routine used before a replaced
+call becomes an input of that call when the routine reads it again. So a
+field the caller rereads after a call, such as a state counter the callee
+may advance, can take any value the outcome needs.
+
 Coverage that needs replaced callees holds only if those callees are
 equivalent too. The report lists them in `mocked_callees`, and
 `mocked_cover` records which outcomes each set of replaced callees reached.
@@ -147,7 +184,7 @@ When the tests leave an outcome of a conditional branch uncovered, Z3 checks
 whether it is reachable at all (`dead_edges.py`):
 
 * It runs the paths that end at the branch symbolically, backwards from the
-  branch for up to 48 instructions. Each path starts from what the
+  branch for up to 160 instructions. Each path starts from what the
   register analysis knows at its first instruction.
 * RAM is one array over canonical addresses, so mirrors share bytes. ROM
   reads come from the image.
@@ -159,6 +196,7 @@ whether it is reachable at all (`dead_edges.py`):
 * An outcome counts as unreachable only when every path to it is. It is
   then listed in `proved_infeasible_edges` and no longer needed for
   verification.
+* It gives up on an outcome after 400 satisfiability checks or 60 seconds.
 
 Like the emulator, the proof assumes that no interrupt changes memory while
 the function runs. Without `z3-solver` installed the prover proves nothing,
@@ -183,10 +221,14 @@ interrupt bits.
 ## Saved cases
 
 Each run writes `seed_cases.json`. For each function it holds the passing
-cases that first covered each outcome, plus enough cases to verify, up to
-48. That covers both the ABI verifier and the Thumb-state fallback. Pass
-the file to a later run with `--seed-cases` and those cases are replayed
-first, before the search.
+cases that first covered each outcome, plus enough cases to verify. Every
+case that covers a new outcome is kept, so replayed cases cannot crowd out
+the ones the search found. That covers both the ABI verifier and the
+Thumb-state fallback. Pass the file to a later run with `--seed-cases`:
+the ABI verifier replays those cases first, before the search. The
+Thumb-state fallback replays them after its own search, so they only add
+coverage and do not change what the search tries; a kept case that needed
+caller stack words gets them for that case alone.
 
 They go through the same checks again, so they claim nothing by
 themselves. But outcomes a run covered stay covered when a change to the

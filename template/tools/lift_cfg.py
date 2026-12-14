@@ -379,6 +379,9 @@ class ControlFlowLifter(Lifter):
         self.uninit_zero = {a: set(regs) for a, regs in (uninit_zero or {}).items()}
         self.preserve_ip_sites = set(preserve_ip_sites)
         self.long_branches = {a: set(targets) for a, targets in (long_branches or {}).items()}
+        self.inferred_long_branches = {}
+        self.tail_cache = {}
+        self.partial_graph = None
         if any(type(count) is not int or not 0 <= count < 4
                for count in self.callback_arities.values()):
             raise ValueError('callback arities must be between zero and three')
@@ -396,6 +399,84 @@ class ControlFlowLifter(Lifter):
         self.raw_summaries = set()
         self.saved_summaries = {}
 
+    def is_long_branch(self, entry, pc, target):
+        """True when the `bl` at `pc` in the function at `entry` is a jump.
+
+        GCC emits `bl` as a far jump inside a function too large for `b`, and
+        only in a function that saved lr.  Configured long branches come first.
+        Otherwise all of these must hold: the function's first instruction
+        pushes lr, the target is out of `b` range (2 KB), and the target is a
+        shared tail of the caller's frame rather than a function, because on
+        its own it releases more stack than it reserves.  `decode` adds the
+        other kind: a far `bl` to an instruction the function already reaches
+        by ordinary control flow, such as a jump back to the top of a loop."""
+        if target in self.long_branches.get(entry, ()) or target in self.inferred_long_branches.get(entry, ()):
+            return True
+        if not entry < target < entry + self.max_size or abs(target - (pc + 4)) < 2048:
+            return False
+        if not self.saves_lr(entry) or not self.unbalanced_tail(target):
+            return False
+        self.inferred_long_branches.setdefault(entry, set()).add(target)
+        return True
+
+    def saves_lr(self, entry):
+        offset = entry - self.base
+        if not 0 <= offset <= len(self.rom) - 2:
+            return False
+        word = int.from_bytes(self.rom[offset:offset + 2], 'little')
+        return word & 0xFF00 == 0xB500
+
+    def unbalanced_tail(self, target, limit=512):
+        """True when code at `target`, followed as a function, returns with a
+        stack pointer above its entry value: it pops a frame it never pushed.
+        A real callee always restores the stack pointer it was called with."""
+        if target in self.tail_cache:
+            return self.tail_cache[target]
+        self.tail_cache[target] = False
+        result = False
+        pending = [(target, 0)]
+        seen = set()
+        end = min(target + limit, self.base + len(self.rom))
+        while pending and len(seen) < 256:
+            pc, depth = pending.pop()
+            if (pc, depth) in seen or not self.base <= pc < end - 1:
+                continue
+            seen.add((pc, depth))
+            off = pc - self.base
+            insn = next(self.md.disasm(self.rom[off:off + 4], pc, 1), None)
+            if insn is None or not is_armv4t_thumb(insn):
+                result = False
+                break
+            m, ops = insn.mnemonic, insn.operands
+            next_pc = pc + insn.size
+            registers = [insn.reg_name(o.reg) for o in ops if o.type == 1]
+            if m == 'push':
+                depth -= 4 * len(ops)
+            elif m == 'pop':
+                depth += 4 * len(ops)
+            elif m in ('add', 'sub') and len(ops) == 2 and registers[:1] == ['sp'] and ops[1].type == 2:
+                depth += ops[1].imm if m == 'add' else -ops[1].imm
+            elif registers[:1] == ['sp']:
+                result = False
+                break
+            if m == 'pop' and 'pc' in registers or m == 'bx' or (m == 'mov' and registers[:1] == ['pc']):
+                if depth > 0:
+                    result = True
+                    continue
+                result = False
+                break
+            if m == 'b':
+                pending.append((ops[0].imm, depth))
+            elif m.startswith('b') and m[1:] in CONDITIONS:
+                pending.extend(((ops[0].imm, depth), (next_pc, depth)))
+            elif m == 'svc':
+                result = False
+                break
+            else:
+                pending.append((next_pc, depth))
+        self.tail_cache[target] = result
+        return result
+
     def thunk_register(self, target):
         """Return N when `target` is a private `bx rN` call thunk."""
         if target in self.indirect_thunks:
@@ -410,13 +491,48 @@ class ControlFlowLifter(Lifter):
         return register
 
     def decode(self, addr, limit, *, shared_tails=False):
+        while True:
+            try:
+                return self.decode_once(addr, limit, shared_tails=shared_tails)
+            except Unsupported:
+                pools = self.pools_after_far_calls(addr, limit, self.partial_graph)
+                if not pools:
+                    raise
+                self.inferred_long_branches.setdefault(addr, set()).update(pools)
+
+    def pools_after_far_calls(self, addr, limit, graph):
+        """Targets of far `bl`s that a failed decode followed into a literal
+        pool.  GCC places a pool only after an unconditional jump, so a far
+        `bl` followed by pool padding (halfword 0, `lsls r0, r0, #0`, which
+        no compiler emits as code) or by a word this function loads as a
+        literal is a jump."""
+        if not graph or not self.saves_lr(addr):
+            return set()
+        literals = set()
+        for pc, step in graph.items():
+            insn = step.insn
+            if insn.mnemonic == 'ldr' and insn.size == 2 and insn.bytes[1] & 0xF8 == 0x48:
+                literals.add(((pc + 4) & ~3) + insn.bytes[0] * 4)
+        found = set()
+        for pc, step in graph.items():
+            if step.insn.mnemonic != 'bl' or step.long_branch or step.indirect_register is not None:
+                continue
+            target, after = step.insn.operands[0].imm, pc + 4
+            if not addr < target < addr + limit or abs(target - after) < 2048:
+                continue
+            offset = after - self.base
+            if (self.rom[offset:offset + 2] == b'\0\0' and after % 4 == 2) or after in literals:
+                found.add(target)
+        return found - self.inferred_long_branches.get(addr, set())
+
+    def decode_once(self, addr, limit, *, shared_tails=False):
         end = min(addr + limit, self.base + len(self.rom))
         if addr < self.base or addr & 1:
             raise Unsupported('invalid Thumb address')
         # Thumb routines may branch to a nearby epilogue owned by another entry.
         start = max(self.base, addr - 2048) if shared_tails else addr
         pending = [addr]
-        graph = {}
+        graph = self.partial_graph = {}
         occupied = set()
         tables = set()
         dispatches = []
@@ -462,7 +578,7 @@ class ControlFlowLifter(Lifter):
                     successors = ()
             elif m == 'pop' and any(insn.reg_name(o.reg) == 'pc' for o in ops):
                 successors = ()
-            elif m == 'bl' and ops[0].imm in self.long_branches.get(addr, ()):
+            elif m == 'bl' and self.is_long_branch(addr, pc, ops[0].imm):
                 successors = (ops[0].imm,)
             elif m == 'bl' and ops[0].imm in self.noreturn_funcs:
                 successors = ()
@@ -481,13 +597,21 @@ class ControlFlowLifter(Lifter):
             graph[pc].dispatch = dispatch
             graph[pc].dispatch_indices = dispatch_indices
             if m == 'bl':
-                if ops[0].imm in self.long_branches.get(addr, ()):
+                if self.is_long_branch(addr, pc, ops[0].imm):
                     graph[pc].long_branch = True
                 else:
                     graph[pc].indirect_register = self.thunk_register(ops[0].imm)
             pending.extend(successors)
         if occupied & tables:
             raise Unsupported('jump table overlaps reachable code')
+        if self.saves_lr(addr):
+            inside = {target for pc, step in graph.items() if step.insn.mnemonic == 'bl'
+                      and not step.long_branch and step.indirect_register is None
+                      for target in (step.insn.operands[0].imm,)
+                      if target in graph and target != addr and abs(target - (pc + 4)) >= 2048}
+            if inside:
+                self.inferred_long_branches.setdefault(addr, set()).update(inside)
+                return self.decode(addr, limit, shared_tails=shared_tails)
         inline_enters = [pc for pc, step in graph.items() if step.inline_arm_enter]
         if dispatches or indirect_calls or inline_enters:
             predecessors = {pc: set() for pc in graph}
@@ -632,7 +756,7 @@ class ControlFlowLifter(Lifter):
             extended = window - 4
             if extended >= start:
                 code = decode_window(extended)
-            if len(code) != 8 or code[-6].mnemonic != 'bl' or code[-6].operands[0].imm not in self.long_branches.get(entry, ()):
+            if len(code) != 8 or code[-6].mnemonic != 'bl' or not self.is_long_branch(entry, code[-6].address, code[-6].operands[0].imm):
                 raise Unsupported('unrecognized jump table')
         scale, literal, add, load, jump = code[-5:]
         if [i.mnemonic for i in (scale, literal, add, load, jump)] != ['lsls', 'ldr', 'adds', 'ldr', 'mov']:

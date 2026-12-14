@@ -1,7 +1,7 @@
 import struct
 import unittest
 
-from verify_lift import DISPSTAT, DMA3_SOURCE, EWRAM, MMIO, Emulator
+from verify_lift import DISPSTAT, DMA3_SOURCE, EEPROM, EWRAM, MMIO, Emulator
 
 
 BASE = 0x08000000
@@ -80,3 +80,24 @@ class Dma3Test(unittest.TestCase):
                 )
                 self.assertIsNone(error)
                 self.assertEqual(result[0], 0x0019)
+
+    def test_eeprom_takes_and_gives_one_bit_per_unit(self):
+        # Send three halfwords to the EEPROM, then read two back into RAM.
+        # The routine reads its destination back, which faults only after
+        # the transfer was accepted.
+        result, error, _ = self.run_display_transfer(EEPROM, 3, 0x8000)
+        self.assertEqual(error, 'Invalid memory read (UC_ERR_READ_UNMAPPED)')
+        rom = struct.pack('<10HI', 0x4B04, 0x6018, 0x605A, 0x6099, 0x6810, 0x4770,
+                          0, 0, 0, 0, DMA3_SOURCE)
+        emulator = Emulator(rom, BASE)
+        lifted = {'call_sites': {}, 'call_args': {}, 'local_frame': None, 'returns_value': True}
+        for fill, expected in ((0, 0), (255, 0x00010001)):
+            with self.subTest(fill=fill):
+                result, error, _ = emulator.run(
+                    BASE, (EEPROM, 0x80000002, EWRAM + 0x200, 0), fill, (), False,
+                    lifted, set(range(BASE, BASE + 12, 2)), {}, 10)
+                self.assertIsNone(error)
+                bits = [entry for entry in emulator.trace if entry[0] == 'eeprom-read']
+                self.assertEqual(len(bits), 2)
+                self.assertEqual(result[0] & 0x00010001, expected & 0x00010001)
+

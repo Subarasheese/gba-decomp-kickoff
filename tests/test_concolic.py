@@ -134,6 +134,50 @@ class ConcolicSearchTest(unittest.TestCase):
                     table[start + offset - MOCK_TABLE] = byte
         self.assertIn(struct.unpack('<2I', table), {(MOCK_PASS, 1), (3, 1)})
 
+    def test_replaced_callee_stores_what_the_caller_reads_again(self):
+        # push {r4, lr}; adds r4, r0, #0; ldrb r1, [r4]; cmp r1, #0; bne end
+        # bl callee; ldrb r0, [r4]; cmp r0, #9; bne end; movs r0, #1
+        # end: pop {r4}; pop {r1}; bx r1; callee: bx lr
+        # The byte must be 0 before the call, so only a callee that stores 9
+        # there reaches the last outcome.
+        from concolic import MOCK_STORES, STORE_ENTRY
+        from verify_lift import (MOCK_AUTO, MOCK_PASS, MOCK_TABLE, MOCK_WORDS,
+                                            fixture_with_mocks)
+        code = struct.pack('<15H', 0xB510, 0x1C04, 0x7821, 0x2900, 0xD105, 0xF000, 0xF807,
+                           0x7820, 0x2809, 0xD100, 0x2001, 0xBC10, 0xBC02, 0x4708, 0x4770)
+        rom, base, entry, whole = lifted_routine(code)
+        emulator = Emulator(rom, base)
+        instructions = set(whole['instructions'])
+
+        def replay(case, lazy):
+            return emulator.run(entry, *case, False, whole, instructions, {}, 256, lazy=lazy)
+
+        # A store entry for the first replaced call writes the byte.
+        stored = ((MOCK_TABLE, bytes(4)), (MOCK_STORES, STORE_ENTRY.pack(1, 9, 0, EWRAM)))
+        result, error, _ = replay(((EWRAM, 0, 0, 0), 0, stored), False)
+        self.assertIsNone(error)
+        self.assertEqual(result[0], 1)
+        concolic = ConcolicSearch(emulator, replay, instructions, fixture_with_mocks,
+                                  successors=whole['successors'],
+                                  mock=(MOCK_TABLE, struct.pack('<I', MOCK_PASS) * MOCK_WORDS),
+                                  mock_auto=struct.pack('<I', MOCK_AUTO))
+        case = ((EWRAM, 0, 0, 0), 0, ())
+        _, error, edges = replay(case, False)
+        self.assertIsNone(error)
+        concolic.observe(case, edges, False)
+        concolic.mocking = True
+        missing = {(entry + 18, entry + 20)}
+        result = None
+        for _ in range(64):
+            case = concolic.next_case(missing)
+            self.assertIsNotNone(case)
+            result, error, edges = replay(case, False)
+            concolic.observe(case, edges, error)
+            if missing <= edges:
+                break
+        self.assertTrue(missing <= edges)
+        self.assertEqual(result[0], 1)
+
     @unittest.skipUnless(smt.available(), 'Z3 is required')
     def test_z3_covers_a_hash_after_the_search_ends(self):
         # ldr r1, =0x9E3779B1; muls r0, r1; lsrs r0, #16; ldr r2, =0x1234

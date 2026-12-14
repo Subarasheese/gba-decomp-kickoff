@@ -107,6 +107,12 @@ def find_candidates(lifter, protected, *, literal_exclusions=None):
     for a in sorted(prologues | targets | vtables | ptr_tables):
         if not (base <= a < base + len(rom)) or intervals_match(protected, a, a + 2):
             continue
+        # A far `bl` inside a large function can target that function's own
+        # shared epilogue.  Such a target is not a function: on its own it
+        # pops a frame it never pushed.
+        if a in targets and not (a in prologues or a in vtables or a in ptr_tables) \
+                and lifter.unbalanced_tail(a):
+            continue
         linear = thumb_valid(lifter.md, rom, base, a)
         supported_target = a in vtables or a in ptr_tables or (a in prologues and a in targets)
         # A linear walk can hit embedded data skipped by a real function.
@@ -136,6 +142,12 @@ def find_candidates(lifter, protected, *, literal_exclusions=None):
                 literal_halfwords.setdefault(halfword, evidence)
         except Unsupported:
             pass
+    # Code another function reaches by a far `bl` jump is part of that
+    # function, not an entry of its own, unless other evidence says so.
+    jumped_into = {t for ts in lifter.inferred_long_branches.values() for t in ts}
+    for a in sorted(jumped_into & candidates.keys()):
+        if candidates[a] == ['bl-target']:
+            del candidates[a]
     covered.sort()
     merged_cov = []
     for s, e in covered:
@@ -484,13 +496,13 @@ def main(argv=None, *, discovered=None, emulator=Emulator, sample_inputs=inputs,
                     reachable_calls.update(address(target) for target in lift['callees'].values())
         if (runner and thumb_state_fallback and not (arm_mode or veneer)
                 and record['status'] != 'verified'):
-            # Cases an earlier run kept come first here too, except those
+            # Cases an earlier run kept are replayed here too, except those
             # that replace callees, which the state verifier does not model.
             state_seeds = [case for case in seeds.get(addr, ())
                            if not any(in_mock_table(a, len(data)) for a, data in case[2])]
             source, state_result = thumb_state_fallback(
-                lifter, addr, bound, copies, state_seeds + fixtures.get(addr, []), sample_inputs,
-                args.samples, steps, output, record)
+                lifter, addr, bound, copies, fixtures.get(addr, []), sample_inputs,
+                args.samples, steps, output, record, seeds=state_seeds)
             usable_state = (
                 state_result['status'] == 'verified'
                 or (state_result['status'] == 'partial'
