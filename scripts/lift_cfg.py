@@ -367,6 +367,9 @@ class ControlFlowLifter(Lifter):
                  infer_thunk_arity=False, noreturn_funcs=(), uninit_zero=None, preserve_ip_sites=(),
                  long_branches=None):
         super().__init__(rom, base)
+        # The whole image, for proofs that read data tables past the code
+        # the lifter decodes; callers that have it set this.
+        self.image = rom
         self.wide_callees = wide_callees or {}
         self.indirect_thunks = indirect_thunks or {}
         self.max_size = max_size
@@ -971,7 +974,7 @@ class ControlFlowLifter(Lifter):
         # Outcomes the register analysis keeps can still be proved
         # unreachable through memory; the verifier asks only for those its
         # tests did not reach.
-        prover = (partial(prove_dead, rom=self.rom, base=self.base, graph=graph,
+        prover = (partial(prove_dead, rom=self.image, base=self.base, graph=graph,
                                     states=self.branch_states, entry=addr)
                   if self.branch_states is not None else None)
         return {'c': c, 'verification_c': verification_c, 'size': last - addr,

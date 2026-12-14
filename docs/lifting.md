@@ -85,7 +85,16 @@ when the function's first instruction pushes `lr`, the target is more than
   loads as a literal. GCC places a pool only after an unconditional jump.
 
 Discovery drops a candidate whose only evidence is a `bl` when it is such
-a shared tail, or when another function jumps into it. `thumb_long_branches`
+a shared tail, or when another function jumps into it. It also drops:
+
+* a `bl` target named only by literal-pool words (`f000 ffff` is the word
+  `0xFFFFF000`, not a call);
+* a prologue-shaped halfword that is a word of a literal pool a decoded
+  function loads (`b5dd 0806` is the pointer `0x0806B5DD`);
+* a prologue-shaped halfword inside another candidate's decoded code that
+  falls through into it (2 bytes into `sub sp, #16; push {..}`). The gap
+  scan can find the real entry 2 bytes before such a guess, so the check
+  runs again after it. `thumb_long_branches`
 in `config/compiler.json` still adds branches the rules miss.
 
 ## What "verified" means
@@ -187,7 +196,9 @@ whether it is reachable at all (`dead_edges.py`):
   branch for up to 160 instructions. Each path starts from what the
   register analysis knows at its first instruction.
 * RAM is one array over canonical addresses, so mirrors share bytes. ROM
-  reads come from the image.
+  reads come from the whole image, past the scanned code too. A ROM read
+  at a symbolic address whose values span at most 4 KB is a table lookup
+  in the image, not an unknown.
 * Everything else becomes an unknown value: calls and BIOS services (which
   also make memory unknown), reads of I/O, BIOS, save or video memory, open
   bus, unaligned accesses, and stores that may start a DMA transfer. So a
@@ -196,7 +207,18 @@ whether it is reachable at all (`dead_edges.py`):
 * An outcome counts as unreachable only when every path to it is. It is
   then listed in `proved_infeasible_edges` and no longer needed for
   verification.
+* Before the path search, two one-query proofs are tried, with their own
+  10-second budget: from the single definitions of what the branch reads,
+  and for a block that only outcomes proved that way enter (up to 4 blocks
+  back).
 * It gives up on an outcome after 400 satisfiability checks or 60 seconds.
+  All proofs of one function share 900 seconds (`PROOF_SECONDS` in
+  `verify_lift.py`); past that, the function is reported with
+  `proof_budget_exhausted`.
+* Outcomes are proved as a set: each is proved on the paths that avoid
+  every outcome in the set. If all of them hold, none is ever taken, since
+  the run up to the first one taken would avoid the set. An outcome that
+  fails leaves the set and the rest are proved again.
 
 Like the emulator, the proof assumes that no interrupt changes memory while
 the function runs. Without `z3-solver` installed the prover proves nothing,
@@ -241,7 +263,8 @@ loses others, and the union keeps them all.
 ## Tests
 
 ```sh
-PYTHONPATH=scripts python3 -m unittest discover -s tests       # lifter unit tests
+PYTHONPATH=scripts python3 -m unittest discover -s tests       # lifter and matcher tests
+GBA_TC=$PWD/toolchain PYTHONPATH=scripts python3 -m unittest tests.test_permute_synthetic
 GBA_DECOMP_PROJECT=/path/to/project PYTHONPATH=scripts \
     python3 -m unittest scripts/test_lift_equiv.py              # needs agbcc + binutils
 ```

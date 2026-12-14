@@ -53,6 +53,84 @@ CONDITIONS = {
 }
 
 
+# A symbolic ROM address whose values span at most this many bytes reads
+# the image itself (a table lookup) instead of an unknown.
+MAX_TABLE = 4096
+# The one-query proofs of an outcome, and of the outcomes that enter its
+# block up to this many blocks back, share this many seconds.
+ENTRY_DEPTH = 4
+CHEAP_SECONDS = 10
+
+
+def bounds(expr):
+    """Unsigned (low, high) of a 32-bit or narrower Z3 term, or None when
+    the simple interval rules below do not bound it."""
+    width = expr.size()
+    top = (1 << width) - 1
+    if z3.is_bv_value(expr):
+        value = expr.as_long()
+        return value, value
+    kind = expr.decl().kind() if z3.is_app(expr) else None
+    children = expr.children() if z3.is_app(expr) else []
+    if z3.is_const(expr):
+        return 0, top
+    if kind == z3.Z3_OP_ZERO_EXT:
+        return bounds(children[0])
+    if kind == z3.Z3_OP_EXTRACT:
+        high_bit, low_bit = expr.params()
+        inner = bounds(children[0])
+        if inner is not None and low_bit == 0 and inner[1] <= top:
+            return inner
+        return 0, top
+    if kind == z3.Z3_OP_CONCAT:
+        low, high, shift = 0, 0, 0
+        for child in reversed(children):
+            part = bounds(child)
+            if part is None:
+                return None
+            # The parts fill disjoint bit fields.
+            low, high = low + (part[0] << shift), high + (part[1] << shift)
+            shift += child.size()
+        return (low, high) if high <= top else None
+    if kind == z3.Z3_OP_BADD:
+        low = high = 0
+        for child in children:
+            part = bounds(child)
+            if part is None:
+                return None
+            low, high = low + part[0], high + part[1]
+        return (low, high) if high <= top else None
+    if kind in (z3.Z3_OP_BSHL, z3.Z3_OP_BMUL, z3.Z3_OP_BLSHR, z3.Z3_OP_BAND) and len(children) == 2:
+        left, right = bounds(children[0]), bounds(children[1])
+        if left is None or right is None:
+            if kind == z3.Z3_OP_BAND:
+                known = left if left is not None else right
+                return (0, known[1]) if known is not None else None
+            return None
+        if kind == z3.Z3_OP_BAND:
+            return 0, min(left[1], right[1])
+        if kind == z3.Z3_OP_BLSHR:
+            if right[0] != right[1]:
+                return 0, left[1]
+            return left[0] >> right[0], left[1] >> right[0]
+        if right[0] != right[1] and left[0] != left[1]:
+            return None
+        if kind == z3.Z3_OP_BSHL:
+            if right[0] != right[1]:
+                return None
+            low, high = left[0] << right[0], left[1] << right[0]
+        else:
+            low, high = left[0] * right[0], left[1] * right[1]
+        return (low, high) if high <= top else None
+    if kind == z3.Z3_OP_ITE:
+        a, b = bounds(children[1]), bounds(children[2])
+        if a is None or b is None:
+            return None
+        return min(a[0], b[0]), max(a[1], b[1])
+    # Any other term: whatever its width allows.
+    return 0, top
+
+
 class Unmodelled(Exception):
     """An instruction the symbolic execution does not cover."""
 
@@ -79,6 +157,9 @@ class Path:
         self.mem = z3.Array(self.name('mem'), z3.BitVecSort(32), z3.BitVecSort(8))
         self.rom_array = z3.Array(self.name('rom'), z3.BitVecSort(32), z3.BitVecSort(8))
         self.constraints = []
+        # When set, RAM reads are new unknowns: a coarser model that keeps
+        # queries small where memory does not decide the outcome.
+        self.forget_ram = False
 
     def name(self, prefix):
         self.fresh += 1
@@ -130,11 +211,41 @@ class Path:
                 known = self.rom_word(value, width)
                 if known is not None:
                     return self.extend(bv(known), width, signed)
-        ram_value = self.read(self.mem, self.canonical(address), width)
+        table = self.rom_table(address, width)
+        if table is not None:
+            # A lookup in a small ROM table reads the image's bytes.
+            return self.extend(z3.If(aligned, table, self.unknown(width)), width, signed)
+        ram_value = (self.unknown(width) if self.forget_ram
+                     else self.read(self.mem, self.canonical(address), width))
         rom_value = self.read(self.rom_array, address & 0x01FFFFFF, width)
         value = z3.If(z3.And(aligned, ram), ram_value,
                       z3.If(z3.And(aligned, rom), rom_value, self.unknown(width)))
         return self.extend(z3.simplify(value), width, signed)
+
+    def rom_table(self, address, width):
+        """The value address reads, as a choice among the image's values,
+        when every value address can take lies in a span of at most
+        MAX_TABLE bytes of the image; None otherwise."""
+        span = bounds(address)
+        if span is None:
+            return None
+        low, high = span
+        if high - low > MAX_TABLE or low < ROM_START or high >= ROM_END:
+            return None
+        if low - self.base < 0 or high + width - self.base > len(self.rom):
+            return None
+        places = {}
+        for at in range(low, high + 1):
+            if at % width == 0:
+                offset = at - self.base
+                places.setdefault(int.from_bytes(self.rom[offset:offset + width], 'little'), []).append(at)
+        if not places:
+            return self.unknown(width)
+        choices = sorted(places.items(), key=lambda item: -len(item[1]))
+        value = bv(choices[0][0])
+        for known, ats in choices[1:]:
+            value = z3.If(z3.Or([address == bv(at) for at in ats]), bv(known), value)
+        return value
 
     @staticmethod
     def extend(value, width, signed):
@@ -471,8 +582,224 @@ def satisfiable(rom, base, graph, states, sequence, taken):
     return solver.check() != z3.unsat
 
 
-def prove_dead(edge, *, rom, base, graph, states, entry):
-    """True if the branch outcome edge = (pc, target) is unreachable."""
+def block_of(graph, predecessors, pc):
+    """Addresses of the straight-line run that ends at pc: back through
+    instructions with one predecessor, which itself has one successor."""
+    run = [pc]
+    while True:
+        earlier = predecessors.get(run[0], ())
+        if len(earlier) != 1 or earlier[0] in run or len(graph[earlier[0]].successors) != 1:
+            return run
+        run.insert(0, earlier[0])
+
+
+def dominators(graph, entry):
+    """Immediate dominators of the reachable addresses (Cooper, Harvey and
+    Kennedy's iteration over reverse postorder)."""
+    order, seen, stack = [], {entry}, [(entry, iter(graph[entry].successors))]
+    while stack:
+        node, successors = stack[-1]
+        for successor in successors:
+            if successor in graph and successor not in seen:
+                seen.add(successor)
+                stack.append((successor, iter(graph[successor].successors)))
+                break
+        else:
+            stack.pop()
+            order.append(node)
+    order.reverse()
+    rank = {node: index for index, node in enumerate(order)}
+    predecessors = {node: [] for node in order}
+    for node in order:
+        for successor in graph[node].successors:
+            if successor in predecessors:
+                predecessors[successor].append(node)
+    idom = {entry: entry}
+    changed = True
+    while changed:
+        changed = False
+        for node in order[1:]:
+            new = None
+            for before in predecessors[node]:
+                if before not in idom:
+                    continue
+                if new is None:
+                    new = before
+                    continue
+                a, b = before, new
+                while a != b:
+                    while rank[a] > rank[b]:
+                        a = idom[a]
+                    while rank[b] > rank[a]:
+                        b = idom[b]
+                new = a
+            if new is not None and idom.get(node) != new:
+                idom[node] = new
+                changed = True
+    return idom
+
+
+def dominates(idom, first, node):
+    while True:
+        if node == first:
+            return True
+        parent = idom.get(node)
+        if parent is None or parent == node:
+            return False
+        node = parent
+
+
+def written_registers(insn):
+    written = {REG_INDEX[reg] for reg in insn.regs_access()[1] if reg in REG_INDEX}
+    if insn.mnemonic in ('bl', 'blx', 'svc', 'swi'):
+        written |= set(CLOBBERED)
+    return written
+
+
+def last_writer(graph, predecessors, idom, node, reg):
+    """The write of reg that every path to node passes last, if one does:
+    a write that dominates node, with no other write of reg on any path
+    from it to node."""
+    site = idom.get(node)
+    while site is not None:
+        if reg in written_registers(graph[site].insn):
+            break
+        if idom.get(site) == site:
+            return None
+        site = idom.get(site)
+    if site is None:
+        return None
+    # Everything that runs between site and node without passing site again.
+    between, stack = set(), [node]
+    while stack:
+        at = stack.pop()
+        for before in predecessors.get(at, ()):
+            if before != site and before not in between:
+                between.add(before)
+                stack.append(before)
+    if any(reg in written_registers(graph[at].insn) for at in between):
+        return None
+    return site
+
+
+def fresh_state(path):
+    """Forget everything: registers, flags and memory become new unknowns."""
+    path.regs = [path.symbol('r%d' % n) for n in range(16)]
+    path.flags = {name: z3.Bool(path.name(name)) for name in 'nzcv'}
+    path.mem = z3.Array(path.name('mem'), z3.BitVecSort(32), z3.BitVecSort(8))
+    sp = path.regs[13]
+    return [sp & 3 == 0, z3.UGE(sp, 0x03000100), z3.ULE(sp, 0x03008000)]
+
+
+def prove_by_definitions(edge, *, rom, base, graph, states, entry, predecessors):
+    """Prove an outcome from the branch's own block and the single
+    definitions of the registers it reads.
+
+    A register written at one place only, which dominates the branch's
+    block, holds there what that write produced. That write's block is
+    executed from what the register analysis knows at its start; all other
+    registers and memory stay unknown in between, so the proof holds for
+    every path, however long, between the two.
+    """
+    pc, target = edge
+    if any(getattr(step, 'arm_step', None) is not None for step in graph.values()):
+        return False
+    block = block_of(graph, predecessors, pc)
+
+    def run(path, addresses, end_target):
+        for index, at in enumerate(addresses):
+            following = addresses[index + 1] if index + 1 < len(addresses) else end_target
+            path.execute(graph[at].insn, at, following)
+
+    try:
+        probe = Path(rom, base)
+        start = list(probe.regs)
+        run(probe, block, target)
+        used = set()
+        for constraint in probe.constraints:
+            names = {str(c) for c in z3_constants(constraint)}
+            used |= {n for n in range(15) if str(start[n]) in names}
+        if not used:
+            return False
+        idom = dominators(graph, entry)
+        definitions = {}
+        for reg in used:
+            site = last_writer(graph, predecessors, idom, block[0], reg)
+            if site is not None and site not in block:
+                definitions[reg] = site
+        if not definitions:
+            return False
+        path = Path(rom, base)
+        path.forget_ram = True
+        constraints = []
+        values = {}
+        for reg, site in definitions.items():
+            run_to = block_of(graph, predecessors, site)
+            constraints += fresh_state(path)
+            constraints.append(facts(path, states, run_to[0], value_condition))
+            run(path, run_to, None)
+            values[reg] = path.regs[reg]
+        constraints += fresh_state(path)
+        constraints.append(facts(path, states, block[0], value_condition))
+        for reg, value in values.items():
+            path.regs[reg] = value
+        run(path, block, target)
+    except Unmodelled:
+        return False
+    solver = z3.Solver()
+    solver.set('timeout', CHECK_TIMEOUT)
+    solver.add(*constraints, *path.constraints)
+    return solver.check() == z3.unsat
+
+
+def z3_constants(expr):
+    """The uninterpreted constants in expr."""
+    found, stack, seen = set(), [expr], set()
+    while stack:
+        node = stack.pop()
+        key = node.get_id()
+        if key in seen:
+            continue
+        seen.add(key)
+        if z3.is_const(node) and node.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+            found.add(node)
+        elif z3.is_app(node):
+            stack.extend(node.children())
+    return found
+
+
+def prove_cheaply(edge, graph, predecessors, entry, prove, deadline, depth=0, active=None):
+    """Prove edge = (pc, target) with prove (one bounded query), or because
+    its block is entered only through outcomes proved the same way."""
+    if time.monotonic() > deadline:
+        return False
+    if prove(edge):
+        return True
+    active = set() if active is None else active
+    first = block_of(graph, predecessors, edge[0])[0]
+    entries = predecessors.get(first, ())
+    if first == entry or not entries or depth >= ENTRY_DEPTH or edge in active:
+        return False
+    active.add(edge)
+    try:
+        return all(len(set(graph[before].successors)) > 1
+                   and graph[before].insn.mnemonic in CONDITIONS
+                   and prove_cheaply((before, first), graph, predecessors, entry, prove,
+                                     deadline, depth + 1, active)
+                   for before in entries)
+    finally:
+        active.discard(edge)
+
+
+def prove_dead(edge, *, rom, base, graph, states, entry, excluded=frozenset()):
+    """True if the branch outcome edge = (pc, target) is unreachable.
+
+    Paths that use an edge in excluded are not followed. That proves
+    something only about a whole set: if every outcome in a set S is proved
+    with excluded=S, none of them is ever taken, because the run up to the
+    first one taken would be a path that avoids S. verify_lift checks the
+    set it asks about that way, dropping outcomes until all of it holds.
+    """
     pc, target = edge
     if z3 is None or isinstance(target, bool) or pc not in graph:
         return False
@@ -485,6 +812,17 @@ def prove_dead(edge, *, rom, base, graph, states, entry):
     for at, step in graph.items():
         for successor in step.successors:
             predecessors.setdefault(successor, []).append(at)
+
+    # First the proofs that take one query each: from the single
+    # definitions of what the branch reads, and for a block that only
+    # outcomes proved that way enter. They have their own short budget, so
+    # the path search below keeps all of its own.
+    def by_definitions(one):
+        return prove_by_definitions(one, rom=rom, base=base, graph=graph, states=states,
+                                    entry=entry, predecessors=predecessors)
+    if prove_cheaply(edge, graph, predecessors, entry, by_definitions,
+                     time.monotonic() + CHEAP_SECONDS):
+        return True
     checks = 0
     deadline = time.monotonic() + MAX_SECONDS
     pending = [(pc,)]
@@ -499,5 +837,6 @@ def prove_dead(edge, *, rom, base, graph, states, entry):
         earlier = predecessors.get(first, ())
         if first == entry or not earlier or len(sequence) >= MAX_PATH:
             return False
-        pending.extend((before, *sequence) for before in earlier)
+        pending.extend((before, *sequence) for before in earlier
+                       if (before, first) not in excluded)
     return True

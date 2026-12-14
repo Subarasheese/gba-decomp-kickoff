@@ -20,7 +20,9 @@ relocated at runtime from compressed/overlay files; detect that early.
    ```
    It fetches `pret/agbcc` (native Linux x86-64) and the Arch
    `arm-none-eabi-binutils` package (modern GNU `as`/`ld`/`objcopy`/`nm`), with no
-   root required. A `venv` and `capstone` are optional, only for the survey.
+   root required. A `venv` with `capstone`, `unicorn`, `z3-solver` and
+   `pycparser` is optional: the survey, the lifter (step 6) and the permuter
+   (step 4) use it.
 3. Read the header (title, game code, maker, version) with
    `scripts/identify_compiler.py`.
 4. Identify the compiler. The script extracts each compiler's `libc.a`/`libgcc.a`
@@ -92,6 +94,26 @@ For each function:
    compiler, links it with the globals and callees pinned to their real
    addresses, and compares the bytes. Iterate until it says `MATCH`.
 
+When the C is right but the bytes are not, let the permuter search the source
+shapes agbcc wants (details in `docs/matching.md`):
+
+```sh
+make permute ADDR=0x0801F008 SRC=src/game/queue.c          # one function
+tools/matcher/permute.py 0801F008 src/game/queue.c --score  # listing + score
+make mass LIST=build/todo.txt MASS_ARGS='--time 600'       # many, from lift drafts
+```
+
+* It cleans lifter drafts first (folds temporaries, rebuilds loops and
+  if/else from gotos), then applies rewrites that keep the function's
+  meaning. A match is linked at the original address and compared byte for
+  byte, like `make check`.
+* `--score` lists the compiled and original instructions side by side; the
+  score counts differing opcodes, registers and length.
+* A draft still scoring in the hundreds after cleanup is too far from the
+  original shape. Rewrite it into natural C (struct fields, real loop
+  counters, natural parameter types) and permute that.
+* Put a `// SYMBOL name 0xADDR` line in the draft for each global it uses.
+
 Rules that make matches real:
 
 * **Flags matter.** Library code in this ROM is compiled without
@@ -102,7 +124,10 @@ Rules that make matches real:
   wrong address fails the byte comparison.
 * **Don't fake it.** No `.incbin` or inline assembly inside a decompiled C
   function unless the original really is hand-written assembly; if it is,
-  matching assembly is the correct deliverable, not C.
+  matching assembly is the correct deliverable, not C. `tools/asm_unit.py`
+  emits such a region (m4a's `m4a_1.s`, BIOS stubs) as one `asm()` block that
+  reassembles to the ROM's bytes. A function the lifter or the permuter fails
+  on is still compiled C: it stays C.
 
 ## Step 5 — Build from C
 
@@ -119,7 +144,7 @@ Byte matching proves one function at a time. To get every function to
 behaviorally equivalent C first, for a port or as matching drafts:
 
 ```sh
-toolchain/venv/bin/pip install 'capstone>=5,<6' 'unicorn>=2.1,<2.2' z3-solver
+toolchain/venv/bin/pip install 'capstone>=5,<6' 'unicorn>=2.1,<2.2' z3-solver pycparser
 make lift LIFT_ARGS='--jobs 8'
 make lift LIFT_ARGS='--seed-cases build/lift_all/seed_cases.json --output build/lift_2'
 ```

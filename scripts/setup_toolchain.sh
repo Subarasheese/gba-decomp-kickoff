@@ -80,10 +80,11 @@ fi
 # --- optional: Python venv for the survey and the lifter -------------------
 # Capstone decodes for the survey, Unicorn runs the equivalence checks, and
 # Z3 extends the input search and proves untested branch outcomes unreachable.
+# pycparser lets the permuter (scripts/matcher) parse and rewrite C.
 if [ "${MINIMAL:-0}" != 1 ]; then
   [ -x "$DEST/venv/bin/python" ] || python3 -m venv "$DEST/venv" 2>/dev/null || true
   [ -x "$DEST/venv/bin/pip" ] && "$DEST/venv/bin/pip" -q install \
-    'capstone>=5,<6' 'unicorn>=2.1,<2.2' z3-solver 2>/dev/null || true
+    'capstone>=5,<6' 'unicorn>=2.1,<2.2' z3-solver pycparser 2>/dev/null || true
 fi
 
 cat > "$DEST/env.sh" <<EOF

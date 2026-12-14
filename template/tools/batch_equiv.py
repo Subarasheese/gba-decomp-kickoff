@@ -98,6 +98,38 @@ def find_thumb_literals(lifter, entry, graph, occupied, end, *, corroborated=Fal
             for halfword in (literal, literal + 2)}
 
 
+def falls_through(rom, base, pc):
+    """Whether the Thumb halfword at pc can continue to pc + 2."""
+    off = pc - base
+    if not 0 <= off < len(rom) - 1:
+        return False
+    h = rom[off] | rom[off + 1] << 8
+    if 0xE000 <= h < 0xE800:                      # b
+        return False
+    if (h & 0xFF80) == 0x4700:                    # bx
+        return False
+    if (h & 0xFF00) == 0xBD00:                    # pop {.., pc}
+        return False
+    if (h & 0xFF87) == 0x4687:                    # mov pc, rX
+        return False
+    if 0xF000 <= h < 0xF800:                      # first half of bl
+        return True
+    return True
+
+
+def bl_sources(rom, base):
+    """Map each Thumb bl target to the addresses of the bl encodings naming it."""
+    sources = {}
+    for off in range(0, (len(rom) & ~1) - 3, 2):
+        h1 = rom[off] | rom[off + 1] << 8
+        h2 = rom[off + 2] | rom[off + 3] << 8
+        if 0xF000 <= h1 <= 0xF7FF and 0xF800 <= h2:
+            imm = ((h1 & 0x7FF) << 12) | ((h2 & 0x7FF) << 1)
+            imm -= (1 << 23) if imm & (1 << 22) else 0
+            sources.setdefault(base + off + 4 + imm, []).append(base + off)
+    return sources
+
+
 def find_candidates(lifter, protected, *, literal_exclusions=None):
     rom, base = lifter.rom, lifter.base
     prologues = {base + off for off in range(0, len(rom) - 1, 2) if rom[off + 1] == 0xB5}
@@ -128,6 +160,7 @@ def find_candidates(lifter, protected, *, literal_exclusions=None):
         code_end = max(code_end, max(a for a in candidates if a < base + 0x40000))
     covered = list(protected)
     literal_halfwords = {}
+    decoded = {}
     for a in sorted(candidates):
         if a >= code_end:
             break
@@ -136,6 +169,7 @@ def find_candidates(lifter, protected, *, literal_exclusions=None):
             occupied = occ | tabs
             end = max(occupied) + 2
             covered.append((a, end))
+            decoded[a] = occ
             literals = find_thumb_literals(lifter, a, g, occupied, end,
                                            corroborated=a in prologues and a in targets)
             for halfword, evidence in literals.items():
@@ -148,6 +182,35 @@ def find_candidates(lifter, protected, *, literal_exclusions=None):
     for a in sorted(jumped_into & candidates.keys()):
         if candidates[a] == ['bl-target']:
             del candidates[a]
+    # A prologue-shaped halfword is only a guess.  Drop it when it is a word
+    # of a literal pool a decoded function loads (b5dd 0806 is the pointer
+    # 0x0806B5DD), or when it sits inside an earlier candidate's decoded code
+    # that falls through into it (2 bytes into `sub sp, #16; push {..}`).
+    guesses = [a for a in sorted(candidates) if candidates[a] == ['push-lr']]
+    for a in guesses:
+        if a in literal_halfwords:
+            del candidates[a]
+
+    sources = bl_sources(rom, base)
+
+    def drop_inner_guesses():
+        # A bl target named only by literal-pool words (f000 ffff is the
+        # word 0xFFFFF000) is not a call target.
+        for a in [a for a in candidates if candidates[a] == ['bl-target']]:
+            pcs = sources.get(a, ())
+            if pcs and all(pc in literal_halfwords and pc + 2 in literal_halfwords for pc in pcs):
+                del candidates[a]
+        owner = {}
+        for a, occ in decoded.items():
+            if a in candidates:
+                for halfword in occ:
+                    owner[halfword] = min(owner.get(halfword, a), a)
+        for a in guesses:
+            if a in candidates and owner.get(a, a) < a and owner.get(a - 2, a) < a \
+                    and a - 2 not in literal_halfwords and falls_through(rom, base, a - 2):
+                del candidates[a]
+
+    drop_inner_guesses()
     covered.sort()
     merged_cov = []
     for s, e in covered:
@@ -180,6 +243,7 @@ def find_candidates(lifter, protected, *, literal_exclusions=None):
                     a += 2
                     continue
                 candidates[a] = ['gap-scan']
+                decoded[a] = occ
                 for halfword, evidence in find_thumb_literals(lifter, a, g, occupied, end).items():
                     literal_halfwords.setdefault(halfword, evidence)
                 a += size
@@ -192,6 +256,8 @@ def find_candidates(lifter, protected, *, literal_exclusions=None):
         cur = max(cur, e)
         if cur >= code_end:
             break
+    # The gap scan can find the real entry 2 bytes before such a guess.
+    drop_inner_guesses()
     return candidates
 
 

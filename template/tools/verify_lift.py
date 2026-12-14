@@ -4,6 +4,7 @@ from collections import Counter
 from math import isqrt
 import random
 import struct
+import time
 from typing import NamedTuple
 
 try:
@@ -136,6 +137,8 @@ UNWRITTEN_FRAME = 'read of unwritten local frame'
 # case counts only if the original gives the same result with either.
 FRAME_FILLS = (0x00, 0xA5)
 LONG_RUN_FACTOR = 8
+# Seconds the unreachability proofs of one function may take in total.
+PROOF_SECONDS = 900
 BIOS_TRANSFER_BUDGET = 0x10000
 # Unmapped pages a tolerant replay may create on demand. Faulting cases rerun
 # with every access in these ranges backed by the fill pattern, and the trace
@@ -1746,9 +1749,26 @@ class Emulator:
             result.update(tested=len(valid), edges_hit=len(covered))
         prover = lifted.get('prove_dead')
         if 'status' not in result and prover is not None and wanted - covered:
-            # Outcomes no test reached may still be proved unreachable.
-            dead = {edge for edge in sorted(wanted - covered, key=str)
-                    if not isinstance(edge[1], bool) and prover(edge)}
+            # Outcomes no test reached may still be proved unreachable. The
+            # proofs of one function share a time budget, which a function
+            # with hundreds of unreached outcomes would otherwise multiply.
+            # Each outcome is proved on the paths that avoid all the
+            # outcomes still in the set (see dead_edges.prove_dead); one that
+            # fails leaves the set, and the rest are proved again without it.
+            deadline = time.monotonic() + PROOF_SECONDS
+            dead = {edge for edge in wanted - covered if not isinstance(edge[1], bool)}
+            settled = False
+            while dead and not settled:
+                settled = True
+                excluded = frozenset(dead)
+                for edge in sorted(excluded, key=str):
+                    if time.monotonic() > deadline:
+                        result['proof_budget_exhausted'] = True
+                        dead = set()
+                        break
+                    if not prover(edge, excluded=excluded):
+                        dead.discard(edge)
+                        settled = False
             if dead:
                 wanted -= dead
                 result['edges_total'] = len(wanted)

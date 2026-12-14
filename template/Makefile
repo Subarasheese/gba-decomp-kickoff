@@ -4,8 +4,10 @@ ROM    ?= baserom.gba
 TOOLCHAIN ?= toolchain
 LIFT_MAX ?= 16384
 LIFT_ARGS ?=
+PERMUTE_ARGS ?=
+MASS_ARGS ?=
 
-.PHONY: all setup rom units rom-units rom-c check progress lift lift-batch lift-match census clean
+.PHONY: all setup rom units rom-units rom-c check progress lift lift-batch lift-match census permute mass clean
 all: rom-c
 
 setup:
@@ -44,6 +46,14 @@ lift-match:
 
 census:
 	$(PYTHON) $(TOOLS)/census.py .
+
+# make permute ADDR=0x08001234 SRC=src/func_08001234.c [PERMUTE_ARGS='--time 600']
+permute:
+	$(PYTHON) $(TOOLS)/matcher/permute.py $(ADDR) $(SRC) $(PERMUTE_ARGS)
+
+# make mass LIST=build/todo.txt [MASS_ARGS='--drafts build/drafts/{addr}.c']
+mass:
+	$(PYTHON) $(TOOLS)/matcher/mass.py --from $(LIST) $(MASS_ARGS)
 
 clean:
 	rm -rf build

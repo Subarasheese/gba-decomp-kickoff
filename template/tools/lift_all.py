@@ -199,6 +199,8 @@ def discover(rom, units, libraries):
     prefix = rom[:CODE_SCAN_END - BASE]
     lifter = batch.ControlFlowLifter(prefix, BASE, indirect_thunks=thunks, max_size=16384,
                                      infer_thunk_arity=True)
+    # Proofs may read data tables past the scanned code.
+    lifter.image = rom
     exclusions = {}
     candidates = batch.find_candidates(lifter, protected, literal_exclusions=exclusions)
     return lifter, candidates, exclusions
